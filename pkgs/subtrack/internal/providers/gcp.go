@@ -22,8 +22,10 @@ var validBQTableRe = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_]+\.[A-Za-z
 type GCPClient struct {
 	Mode           string // "manual" or "bigquery"
 	BQTable        string
+	CachedBQTable  string // previously auto-discovered table (re-discovered if 404)
 	HTTPClient     *http.Client
 	BQBaseURL      string // defaults to https://bigquery.googleapis.com
+	CRMBaseURL     string // defaults to https://cloudresourcemanager.googleapis.com
 	GoogleTokenURL string // defaults to https://oauth2.googleapis.com/token
 }
 
@@ -32,10 +34,20 @@ type GCPSpendResult struct {
 	Mode              string
 	Configured        bool
 	MonthKey          string
+	Table             string // effective BigQuery table queried (configured or auto-discovered)
+	Discovered        bool   // true when table was automatically discovered this cycle
 	SpendUSD          float64 // effective credit drawdown USD (promotional credits if present, else gross cost)
 	GrossCostUSD      float64
 	CreditsAppliedUSD float64
 	Fallback          string // non-empty when bigquery mode fell back gracefully
+}
+
+// GCPDiscoveryResult holds the results of scanning accessible GCP projects/datasets
+// for Cloud Billing BigQuery export tables (gcp_billing_export_v1_*).
+type GCPDiscoveryResult struct {
+	Table           string   `json:"table"`
+	Tables          []string `json:"tables,omitempty"`
+	ProjectsScanned int      `json:"projects_scanned"`
 }
 
 // NewGCPClient creates a GCP billing reader.
@@ -49,12 +61,25 @@ func NewGCPClient(mode, bqTable string) *GCPClient {
 		BQTable:        strings.TrimSpace(bqTable),
 		HTTPClient:     &http.Client{Timeout: 25 * time.Second},
 		BQBaseURL:      "https://bigquery.googleapis.com",
+		CRMBaseURL:     "https://cloudresourcemanager.googleapis.com",
 		GoogleTokenURL: defaultGoogleTokenURL,
 	}
 }
 
+func buildGCPBillingQuery(table, invoiceMonth string) string {
+	// Query both gross cost and promotional credit offsets (GCP stores credits as negative amounts).
+	return fmt.Sprintf(
+		"SELECT COALESCE(ROUND(SUM(cost), 2), 0) AS spend_usd, "+
+			"COALESCE(ROUND(SUM((SELECT COALESCE(SUM(c.amount), 0) FROM UNNEST(credits) c)), 2), 0) AS credits_usd "+
+			"FROM `%s` WHERE invoice.month = '%s'",
+		table, invoiceMonth,
+	)
+}
+
 // FetchMonthlySpend returns cumulative USD credit drawdown for the current invoice month.
-// In manual mode (or if BigQuery is unconfigured), Configured is false and no error is returned.
+// In manual mode, Configured is false and no error is returned.
+// In bigquery mode, if BQTable is empty, it automatically discovers gcp_billing_export_v1_*
+// using the signed-in Google OAuth token (from `subtrack login gcp` / ADC / gcloud).
 func (c *GCPClient) FetchMonthlySpend(ctx context.Context, now time.Time) (GCPSpendResult, error) {
 	nowUTC := now.UTC()
 	invoiceMonth := nowUTC.Format("200601")
@@ -68,58 +93,100 @@ func (c *GCPClient) FetchMonthlySpend(ctx context.Context, now time.Time) (GCPSp
 		}, nil
 	}
 
-	if c.BQTable == "" {
-		return GCPSpendResult{
-			Mode:       "bigquery",
-			Configured: false,
-			MonthKey:   monthKey,
-			Fallback:   "gcp_bq_table is empty; using local ledger",
-		}, nil
-	}
-
-	if !validBQTableRe.MatchString(c.BQTable) {
-		return GCPSpendResult{
-			Mode:       "bigquery",
-			Configured: false,
-			MonthKey:   monthKey,
-		}, fmt.Errorf("invalid gcp_bq_table %q (expected project.dataset.table)", c.BQTable)
-	}
-
-	// Query both gross cost and promotional credit offsets (GCP stores credits as negative amounts).
-	query := fmt.Sprintf(
-		"SELECT COALESCE(ROUND(SUM(cost), 2), 0) AS spend_usd, "+
-			"COALESCE(ROUND(SUM((SELECT COALESCE(SUM(c.amount), 0) FROM UNNEST(credits) c)), 2), 0) AS credits_usd "+
-			"FROM `%s` WHERE invoice.month = '%s'",
-		c.BQTable, invoiceMonth,
-	)
-
-	// Strategy 1: BigQuery REST API via GCP_ACCESS_TOKEN, dedicated GCP ADC, global ADC, or `gcloud`.
+	// Resolve Google OAuth token first so we can auto-discover the export table if needed.
 	token, _, tokErr := ResolveGoogleAccessToken(ctx, c.HTTPClient, c.GoogleTokenURL, "gcp", "GCP_ACCESS_TOKEN")
 	if tokErr != nil {
 		return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey}, tokErr
 	}
-	if token != "" {
-		project := strings.SplitN(c.BQTable, ".", 2)[0]
-		gross, creditsRaw, err := c.queryBigQueryREST(ctx, project, token, query)
-		if err != nil {
-			return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey}, err
+
+	table := strings.TrimSpace(c.BQTable)
+	usingCached := false
+	discoveredNow := false
+
+	if table == "" && strings.TrimSpace(c.CachedBQTable) != "" && validBQTableRe.MatchString(strings.TrimSpace(c.CachedBQTable)) {
+		table = strings.TrimSpace(c.CachedBQTable)
+		usingCached = true
+	}
+
+	if table == "" {
+		if token == "" {
+			return GCPSpendResult{
+				Mode:       "bigquery",
+				Configured: false,
+				MonthKey:   monthKey,
+				Fallback:   "gcp_bq_table is empty and no Google OAuth login found; run 'subtrack login gcp' or set gcp_bq_table",
+			}, nil
 		}
-		return buildGCPResult(monthKey, gross, creditsRaw), nil
+		disc, dErr := c.DiscoverBillingTable(ctx, token)
+		if dErr != nil {
+			return GCPSpendResult{
+				Mode:       "bigquery",
+				Configured: false,
+				MonthKey:   monthKey,
+				Fallback:   fmt.Sprintf("auto-detect BigQuery table failed (%v); using manual ledger", dErr),
+			}, nil
+		}
+		if disc.Table == "" {
+			return GCPSpendResult{
+				Mode:       "bigquery",
+				Configured: false,
+				MonthKey:   monthKey,
+				Fallback:   fmt.Sprintf("no gcp_billing_export_v1_* table found across %d GCP project(s) — enable Billing Export -> BigQuery in GCP Console", disc.ProjectsScanned),
+			}, nil
+		}
+		table = disc.Table
+		discoveredNow = true
+	}
+
+	if !validBQTableRe.MatchString(table) {
+		return GCPSpendResult{
+			Mode:       "bigquery",
+			Configured: false,
+			MonthKey:   monthKey,
+		}, fmt.Errorf("invalid gcp_bq_table %q (expected project.dataset.table)", table)
+	}
+
+	query := buildGCPBillingQuery(table, invoiceMonth)
+
+	// Strategy 1: BigQuery REST API via GCP_ACCESS_TOKEN, dedicated GCP ADC, global ADC, or `gcloud`.
+	if token != "" {
+		project := strings.SplitN(table, ".", 2)[0]
+		gross, creditsRaw, err := c.queryBigQueryREST(ctx, project, token, query)
+		if err != nil && usingCached && strings.Contains(err.Error(), "HTTP 404") {
+			// Cached auto-discovered table disappeared or moved — re-discover once.
+			if disc, dErr := c.DiscoverBillingTable(ctx, token); dErr == nil && disc.Table != "" && disc.Table != table {
+				table = disc.Table
+				discoveredNow = true
+				project = strings.SplitN(table, ".", 2)[0]
+				query = buildGCPBillingQuery(table, invoiceMonth)
+				gross, creditsRaw, err = c.queryBigQueryREST(ctx, project, token, query)
+			}
+		}
+		if err != nil {
+			return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey, Table: table}, err
+		}
+		res := buildGCPResult(monthKey, gross, creditsRaw)
+		res.Table = table
+		res.Discovered = discoveredNow
+		return res, nil
 	}
 
 	// Strategy 2: `bq` CLI if installed on PATH.
 	if bqPath, err := exec.LookPath("bq"); err == nil {
 		gross, creditsRaw, qErr := queryBigQueryCLI(ctx, bqPath, query)
 		if qErr != nil {
-			return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey}, qErr
+			return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey, Table: table}, qErr
 		}
-		return buildGCPResult(monthKey, gross, creditsRaw), nil
+		res := buildGCPResult(monthKey, gross, creditsRaw)
+		res.Table = table
+		return res, nil
 	}
 
 	return GCPSpendResult{
 		Mode:       "bigquery",
 		Configured: false,
 		MonthKey:   monthKey,
+		Table:      table,
 		Fallback:   "no Google OAuth ADC/gcloud token or 'bq' CLI available; using manual ledger",
 	}, nil
 }
@@ -251,58 +318,83 @@ func round2USD(v float64) float64 {
 	return math.Round(v*100) / 100
 }
 
-// DiscoverGCPBillingTable attempts to locate an existing gcp_billing_export_v1_* BigQuery
-// table across the signed-in user's accessible GCP projects (best-effort, returns "" if none).
-func DiscoverGCPBillingTable(ctx context.Context, httpClient *http.Client, accessToken string) string {
+// DiscoverBillingTable locates Cloud Billing BigQuery export tables across the
+// signed-in user's accessible GCP projects. It merges projects from both the
+// BigQuery projects API and Cloud Resource Manager, preferring standard export
+// tables (`gcp_billing_export_v1_*`) over detailed tables (`gcp_billing_export_resource_v1_*`).
+func (c *GCPClient) DiscoverBillingTable(ctx context.Context, accessToken string) (GCPDiscoveryResult, error) {
 	if strings.TrimSpace(accessToken) == "" {
-		return ""
+		return GCPDiscoveryResult{}, fmt.Errorf("missing Google OAuth access token")
 	}
+	httpClient := c.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	bqBase := strings.TrimRight(c.BQBaseURL, "/")
+	if bqBase == "" {
+		bqBase = "https://bigquery.googleapis.com"
+	}
+	crmBase := strings.TrimRight(c.CRMBaseURL, "/")
+	if crmBase == "" {
+		crmBase = "https://cloudresourcemanager.googleapis.com"
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://cloudresourcemanager.googleapis.com/v1/projects?pageSize=20", nil)
-	if err != nil {
-		return ""
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return ""
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ""
+	seenProj := make(map[string]bool)
+	projectIDs := make([]string, 0, 16)
+	addProj := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seenProj[id] {
+			return
+		}
+		seenProj[id] = true
+		projectIDs = append(projectIDs, id)
 	}
 
-	var projResp struct {
-		Projects []struct {
-			ProjectID      string `json:"projectId"`
-			LifecycleState string `json:"lifecycleState"`
-		} `json:"projects"`
-	}
-	if json.Unmarshal(body, &projResp) != nil {
-		return ""
+	// Source 1: BigQuery Projects API (returns projects where BigQuery is directly accessible).
+	if body, ok := gcpGET(ctx, httpClient, bqBase+"/bigquery/v2/projects?maxResults=50", accessToken); ok {
+		var bqProjs struct {
+			Projects []struct {
+				ID               string `json:"id"`
+				ProjectReference struct {
+					ProjectID string `json:"projectId"`
+				} `json:"projectReference"`
+			} `json:"projects"`
+		}
+		if json.Unmarshal(body, &bqProjs) == nil {
+			for _, p := range bqProjs.Projects {
+				if p.ProjectReference.ProjectID != "" {
+					addProj(p.ProjectReference.ProjectID)
+				} else {
+					addProj(p.ID)
+				}
+			}
+		}
 	}
 
-	for _, proj := range projResp.Projects {
-		if proj.ProjectID == "" || (proj.LifecycleState != "" && proj.LifecycleState != "ACTIVE") {
-			continue
+	// Source 2: Cloud Resource Manager API (fallback/union for active GCP projects).
+	if body, ok := gcpGET(ctx, httpClient, crmBase+"/v1/projects?pageSize=30", accessToken); ok {
+		var crmProjs struct {
+			Projects []struct {
+				ProjectID      string `json:"projectId"`
+				LifecycleState string `json:"lifecycleState"`
+			} `json:"projects"`
 		}
-		dsReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
-			fmt.Sprintf("https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets?maxResults=20", proj.ProjectID), nil)
-		if err != nil {
-			continue
+		if json.Unmarshal(body, &crmProjs) == nil {
+			for _, p := range crmProjs.Projects {
+				if p.LifecycleState != "" && p.LifecycleState != "ACTIVE" {
+					continue
+				}
+				addProj(p.ProjectID)
+			}
 		}
-		dsReq.Header.Set("Authorization", "Bearer "+accessToken)
-		dsResp, err := httpClient.Do(dsReq)
-		if err != nil {
-			continue
-		}
-		dsBody, _ := io.ReadAll(io.LimitReader(dsResp.Body, 1<<20))
-		_ = dsResp.Body.Close()
-		if dsResp.StatusCode < 200 || dsResp.StatusCode >= 300 {
+	}
+
+	var standardTables []string
+	var detailedTables []string
+
+	for _, projID := range projectIDs {
+		dsBody, ok := gcpGET(ctx, httpClient, fmt.Sprintf("%s/bigquery/v2/projects/%s/datasets?maxResults=30", bqBase, projID), accessToken)
+		if !ok {
 			continue
 		}
 		var dsList struct {
@@ -316,23 +408,12 @@ func DiscoverGCPBillingTable(ctx context.Context, httpClient *http.Client, acces
 			continue
 		}
 		for _, ds := range dsList.Datasets {
-			dsID := ds.DatasetReference.DatasetID
+			dsID := strings.TrimSpace(ds.DatasetReference.DatasetID)
 			if dsID == "" {
 				continue
 			}
-			tbReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
-				fmt.Sprintf("https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets/%s/tables?maxResults=30", proj.ProjectID, dsID), nil)
-			if err != nil {
-				continue
-			}
-			tbReq.Header.Set("Authorization", "Bearer "+accessToken)
-			tbResp, err := httpClient.Do(tbReq)
-			if err != nil {
-				continue
-			}
-			tbBody, _ := io.ReadAll(io.LimitReader(tbResp.Body, 1<<20))
-			_ = tbResp.Body.Close()
-			if tbResp.StatusCode < 200 || tbResp.StatusCode >= 300 {
+			tbBody, ok := gcpGET(ctx, httpClient, fmt.Sprintf("%s/bigquery/v2/projects/%s/datasets/%s/tables?maxResults=50", bqBase, projID, dsID), accessToken)
+			if !ok {
 				continue
 			}
 			var tbList struct {
@@ -346,11 +427,57 @@ func DiscoverGCPBillingTable(ctx context.Context, httpClient *http.Client, acces
 				continue
 			}
 			for _, tb := range tbList.Tables {
-				if strings.HasPrefix(tb.TableReference.TableID, "gcp_billing_export_v1_") {
-					return fmt.Sprintf("%s.%s.%s", proj.ProjectID, dsID, tb.TableReference.TableID)
+				tID := strings.TrimSpace(tb.TableReference.TableID)
+				switch {
+				case strings.HasPrefix(tID, "gcp_billing_export_v1_"):
+					standardTables = append(standardTables, fmt.Sprintf("%s.%s.%s", projID, dsID, tID))
+				case strings.HasPrefix(tID, "gcp_billing_export_resource_v1_"):
+					detailedTables = append(detailedTables, fmt.Sprintf("%s.%s.%s", projID, dsID, tID))
 				}
 			}
 		}
 	}
-	return ""
+
+	allTables := append(standardTables, detailedTables...)
+	best := ""
+	if len(allTables) > 0 {
+		best = allTables[0]
+	}
+	return GCPDiscoveryResult{
+		Table:           best,
+		Tables:          allTables,
+		ProjectsScanned: len(projectIDs),
+	}, nil
+}
+
+func gcpGET(ctx context.Context, httpClient *http.Client, endpoint, accessToken string) ([]byte, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, false
+	}
+	return body, true
+}
+
+// DiscoverGCPBillingTable attempts to locate an existing gcp_billing_export_v1_* BigQuery
+// table across the signed-in user's accessible GCP projects (best-effort, returns "" if none).
+func DiscoverGCPBillingTable(ctx context.Context, httpClient *http.Client, accessToken string) string {
+	client := NewGCPClient("bigquery", "")
+	if httpClient != nil {
+		client.HTTPClient = httpClient
+	}
+	res, err := client.DiscoverBillingTable(ctx, accessToken)
+	if err != nil {
+		return ""
+	}
+	return res.Table
 }

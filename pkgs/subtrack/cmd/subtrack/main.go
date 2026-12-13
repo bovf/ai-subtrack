@@ -119,6 +119,8 @@ func run(args []string) error {
 		return runLogout(stateDir, rest[1:])
 	case "auth-status":
 		return runAuthStatus(stateDir, jsonOut)
+	case "discover-gcp":
+		return runDiscoverGCP(rest[1:], jsonOut)
 	case "init-config":
 		return runInitConfig(configPath)
 	case "help":
@@ -169,6 +171,9 @@ func runSync(cfg config.Config, ledgerPath, statePath string) error {
 	}
 	for _, w := range summary.Warnings {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	if summary.GCP.Discovered && summary.GCP.Table != "" {
+		fmt.Fprintf(os.Stderr, "auto-discovered GCP BigQuery export table: %s\n", summary.GCP.Table)
 	}
 	oai := summary.Snapshot.Pools.OpenAIAPI
 	gcp := summary.Snapshot.Pools.GCPCredits
@@ -753,6 +758,80 @@ func runAuthStatus(stateDir string, jsonOut bool) error {
 	return nil
 }
 
+func runDiscoverGCP(args []string, globalJSON bool) error {
+	fs := flag.NewFlagSet("discover-gcp", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var asJSON bool
+	fs.BoolVar(&asJSON, "json", globalJSON, "print JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	emitJSON := func(ok bool, table string, tables []string, scanned int, errMsg string) error {
+		payload := map[string]any{
+			"ok":               ok,
+			"table":            table,
+			"tables":           tables,
+			"projects_scanned": scanned,
+		}
+		if errMsg != "" {
+			payload["error"] = errMsg
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(payload)
+		if !ok {
+			os.Exit(1)
+		}
+		return nil
+	}
+
+	token, _, tokErr := providers.ResolveGoogleAccessToken(ctx, nil, "", "gcp", "GCP_ACCESS_TOKEN")
+	if tokErr != nil {
+		if asJSON {
+			return emitJSON(false, "", nil, 0, tokErr.Error())
+		}
+		return tokErr
+	}
+	if token == "" {
+		msg := "not signed in to GCP — run 'subtrack login gcp' (or click GCP Sign In in Settings)"
+		if asJSON {
+			return emitJSON(false, "", nil, 0, msg)
+		}
+		return errors.New(msg)
+	}
+
+	client := providers.NewGCPClient("bigquery", "")
+	disc, err := client.DiscoverBillingTable(ctx, token)
+	if err != nil {
+		if asJSON {
+			return emitJSON(false, "", nil, 0, err.Error())
+		}
+		return err
+	}
+	if disc.Table == "" {
+		msg := fmt.Sprintf("no gcp_billing_export_v1_* table found across %d GCP project(s) — enable Billing Export -> BigQuery in GCP Console", disc.ProjectsScanned)
+		if asJSON {
+			return emitJSON(false, "", nil, disc.ProjectsScanned, msg)
+		}
+		return errors.New(msg)
+	}
+
+	if asJSON {
+		return emitJSON(true, disc.Table, disc.Tables, disc.ProjectsScanned, "")
+	}
+	fmt.Printf("Discovered BigQuery billing export table: %s (scanned %d project(s))\n", disc.Table, disc.ProjectsScanned)
+	for _, t := range disc.Tables {
+		if t != disc.Table {
+			fmt.Printf("  additional table: %s\n", t)
+		}
+	}
+	return nil
+}
+
 func runInitConfig(configPath string) error {
 	path := configPath
 	if path == "" {
@@ -886,6 +965,7 @@ Usage:
   subtrack login <colab|gcp|codex|google-ai>           Sign in via OAuth / CLI browser flow
   subtrack logout <colab|gcp|codex>                    Remove saved SubTrack OAuth credentials
   subtrack auth-status                                 Show Codex, Google AI, Colab & GCP auth status
+  subtrack discover-gcp [--json]                       Auto-discover GCP BigQuery billing export table via OAuth
   subtrack init-config                                 Write starter ~/.config/subtrack/config.toml
 
 Flags:

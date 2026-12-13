@@ -81,6 +81,7 @@ local gpuRates: { [string]: string } = {
 local statusError: string? = nil
 local statusInfo: string? = nil
 local saving = false
+local discoveringBq = false
 
 local function trim(s: string): string
   return (string.match(s, "^%s*(.-)%s*$") or "")
@@ -689,15 +690,27 @@ local function render()
   }
 
   if isBigQuery then
-    table.insert(gcpCardChildren, fieldLabel("BigQuery Export Table", "project.dataset.table"))
-    table.insert(gcpCardChildren, ui.input({
-      key = "gcp-bq-" .. tostring(formRev),
-      value = gcpBqTable,
-      placeholder = "my-proj.billing.gcp_billing_export_v1_XXXXXX",
-      fontSize = 12,
-      controlSize = "sm",
-      onChange = "onGcpBqChanged",
-      onSubmit = "onSaveClicked",
+    table.insert(gcpCardChildren, fieldLabel("BigQuery Export Table", "optional · auto-detected"))
+    table.insert(gcpCardChildren, ui.row({ gap = 6, align = "center" }, {
+      ui.input({
+        key = "gcp-bq-" .. tostring(formRev),
+        value = gcpBqTable,
+        placeholder = "Blank = auto-detect on sync",
+        fontSize = 12,
+        controlSize = "sm",
+        flexGrow = 1,
+        onChange = "onGcpBqChanged",
+        onSubmit = "onSaveClicked",
+      }),
+      ui.button({
+        label = discoveringBq and "…" or "Detect",
+        icon = "search",
+        variant = "outline",
+        size = "sm",
+        disabled = discoveringBq,
+        tooltip = "Scan accessible GCP projects for gcp_billing_export_v1_* via OAuth",
+        onClick = "onDiscoverGcpBq",
+      }),
     }))
   end
 
@@ -1180,12 +1193,46 @@ end
 function onGcpModeChanged(idx, _text)
   gcpModeIndex = tonumber(idx) or 0
   statusError = nil
+  if gcpModeIndex == 1 and trim(gcpBqTable) == "" and gcpAuth.discovered_bq_table ~= "" then
+    gcpBqTable = gcpAuth.discovered_bq_table
+    formRev = formRev + 1
+  end
   render()
 end
 
 function onGcpBqChanged(val)
   gcpBqTable = val or ""
   statusError = nil
+end
+
+function onDiscoverGcpBq()
+  if discoveringBq then
+    return
+  end
+  discoveringBq = true
+  statusError = nil
+  statusInfo = "Scanning accessible GCP projects for BigQuery billing export table..."
+  render()
+
+  noctalia.runAsync("subtrack discover-gcp --json", function(res)
+    discoveringBq = false
+    local raw = (res and type(res.stdout) == "string") and trim(res.stdout) or ""
+    local decoded = raw ~= "" and noctalia.json.decode(raw) or nil
+    if type(decoded) == "table" and decoded.ok == true and type(decoded.table) == "string" and trim(decoded.table) ~= "" then
+      gcpBqTable = trim(decoded.table)
+      formRev = formRev + 1
+      statusError = nil
+      statusInfo = "Detected BigQuery table: " .. gcpBqTable
+    else
+      statusInfo = nil
+      local errMsg = (type(decoded) == "table" and type(decoded.error) == "string" and trim(decoded.error) ~= "")
+        and trim(decoded.error)
+        or ((res and type(res.stderr) == "string" and trim(res.stderr) ~= "") and trim(res.stderr)
+          or "No gcp_billing_export_v1_* table found — enable Billing Export via ↗ BQ Export.")
+      statusError = errMsg
+    end
+    render()
+  end, 25000)
 end
 
 function onTerminalCmdChanged(val)
@@ -1295,6 +1342,7 @@ function onOpen(_context)
   noctalia.setUpdateInterval(AUTH_POLL_MS)
   showApiKey = false
   saving = false
+  discoveringBq = false
   statusError = nil
   statusInfo = nil
   lastAuthSignature = ""

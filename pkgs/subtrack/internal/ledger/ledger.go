@@ -68,14 +68,15 @@ type OpenAILedger struct {
 
 // GCPLedger tracks the Google AI Ultra monthly Cloud credits (12-month FIFO rollover).
 type GCPLedger struct {
-	CycleStartDay   int        `json:"cycle_start_day"`
-	MonthlyGrantUSD float64    `json:"monthly_grant_usd"`
-	Claimed         bool       `json:"claimed"`
-	ClaimedAt       *time.Time `json:"claimed_at,omitempty"`
-	LastGrantedAt   time.Time  `json:"last_granted_at"`
-	LastSyncedSpend float64    `json:"last_synced_spend"`
-	LastSyncedMonth string     `json:"last_synced_month,omitempty"`
-	Buckets         []Bucket   `json:"buckets"`
+	CycleStartDay     int        `json:"cycle_start_day"`
+	MonthlyGrantUSD   float64    `json:"monthly_grant_usd"`
+	Claimed           bool       `json:"claimed"`
+	ClaimedAt         *time.Time `json:"claimed_at,omitempty"`
+	LastGrantedAt     time.Time  `json:"last_granted_at"`
+	LastSyncedSpend   float64    `json:"last_synced_spend"`
+	LastSyncedMonth   string     `json:"last_synced_month,omitempty"`
+	DiscoveredBQTable string     `json:"discovered_bq_table,omitempty"`
+	Buckets           []Bucket   `json:"buckets"`
 }
 
 // ColabLedger tracks the Google AI Ultra 2,000 CCU/mo Colab pool (90-day FIFO rollover).

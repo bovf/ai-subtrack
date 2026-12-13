@@ -59,12 +59,20 @@ func SyncOnce(ctx context.Context, cfg config.Config, ledgerPath, statePath stri
 	}
 
 	// 2. Poll GCP billing export (BigQuery) if enabled; manual mode is a clean no-op.
+	// When gcp_bq_table is blank, GCPClient auto-discovers gcp_billing_export_v1_* via OAuth
+	// and caches the discovered table in ledger.json for fast subsequent 15-minute polls.
 	gcpClient := NewGCPClient(cfg.GCPBillingMode, cfg.GCPBQTable)
+	if cfg.GCPBQTable == "" && l.GCP.DiscoveredBQTable != "" {
+		gcpClient.CachedBQTable = l.GCP.DiscoveredBQTable
+	}
 	gcpRes, gcpErr := gcpClient.FetchMonthlySpend(ctx, nowUTC)
 	summary.GCP = gcpRes
 	if gcpErr != nil {
 		summary.Warnings = append(summary.Warnings, fmt.Sprintf("gcp poll: %v", gcpErr))
 	} else if gcpRes.Configured {
+		if cfg.GCPBQTable == "" && gcpRes.Table != "" {
+			l.GCP.DiscoveredBQTable = gcpRes.Table
+		}
 		l.SyncGCPMonthlySpend(gcpRes.MonthKey, gcpRes.SpendUSD, nowUTC)
 	} else if gcpRes.Fallback != "" {
 		summary.Warnings = append(summary.Warnings, "gcp: "+gcpRes.Fallback)

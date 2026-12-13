@@ -545,3 +545,75 @@ func TestGoogleAIPlanLimitsAgyAndCloudCodeFallback(t *testing.T) {
 		t.Fatalf("unexpected cloudcode fallback limits: %+v", fbRes)
 	}
 }
+
+func TestGCPBigQueryAutoDiscoveryAndCachedRetry(t *testing.T) {
+	now := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ya29.bq-disc" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/bigquery/v2/projects":
+			_, _ = w.Write([]byte(`{"projects":[{"projectReference":{"projectId":"proj-bq"}}]}`))
+		case "/v1/projects":
+			_, _ = w.Write([]byte(`{"projects":[{"projectId":"proj-disabled","lifecycleState":"ACTIVE"},{"projectId":"proj-crm","lifecycleState":"ACTIVE"}]}`))
+		case "/bigquery/v2/projects/proj-disabled/datasets":
+			w.WriteHeader(http.StatusForbidden)
+		case "/bigquery/v2/projects/proj-crm/datasets":
+			_, _ = w.Write([]byte(`{"datasets":[{"datasetReference":{"datasetId":"detailed_ds"}}]}`))
+		case "/bigquery/v2/projects/proj-crm/datasets/detailed_ds/tables":
+			_, _ = w.Write([]byte(`{"tables":[{"tableReference":{"tableId":"gcp_billing_export_resource_v1_012345_ABCDEF_678901"}}]}`))
+		case "/bigquery/v2/projects/proj-bq/datasets":
+			_, _ = w.Write([]byte(`{"datasets":[{"datasetReference":{"datasetId":"billing_ds"}}]}`))
+		case "/bigquery/v2/projects/proj-bq/datasets/billing_ds/tables":
+			_, _ = w.Write([]byte(`{"tables":[{"tableReference":{"tableId":"other_table"}},{"tableReference":{"tableId":"gcp_billing_export_v1_012345_ABCDEF_678901"}}]}`))
+		case "/bigquery/v2/projects/old-proj/queries":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"Not found"}}`))
+		case "/bigquery/v2/projects/proj-bq/queries":
+			_, _ = w.Write([]byte(`{"rows":[{"f":[{"v":"18.50"},{"v":"-14.25"}]}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GCP_ACCESS_TOKEN", "ya29.bq-disc")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+
+	// 1. Blank BQTable triggers auto-discovery, prefers standard v1 table over detailed resource table, and queries credits applied ($14.25).
+	client := providers.NewGCPClient("bigquery", "")
+	client.HTTPClient = srv.Client()
+	client.BQBaseURL = srv.URL
+	client.CRMBaseURL = srv.URL
+
+	res, err := client.FetchMonthlySpend(context.Background(), now)
+	if err != nil {
+		t.Fatalf("FetchMonthlySpend auto-discovery failed: %v", err)
+	}
+	wantTable := "proj-bq.billing_ds.gcp_billing_export_v1_012345_ABCDEF_678901"
+	if !res.Configured || !res.Discovered || res.Table != wantTable {
+		t.Fatalf("expected discovered table %q, got %+v", wantTable, res)
+	}
+	if res.SpendUSD != 14.25 || res.GrossCostUSD != 18.50 || res.CreditsAppliedUSD != 14.25 {
+		t.Fatalf("unexpected auto-discovered spend result: %+v", res)
+	}
+
+	// 2. Stale CachedBQTable returning 404 automatically re-discovers and retries cleanly.
+	staleClient := providers.NewGCPClient("bigquery", "")
+	staleClient.CachedBQTable = "old-proj.old_ds.gcp_billing_export_v1_000000"
+	staleClient.HTTPClient = srv.Client()
+	staleClient.BQBaseURL = srv.URL
+	staleClient.CRMBaseURL = srv.URL
+
+	retryRes, err := staleClient.FetchMonthlySpend(context.Background(), now)
+	if err != nil {
+		t.Fatalf("FetchMonthlySpend stale cache retry failed: %v", err)
+	}
+	if !retryRes.Discovered || retryRes.Table != wantTable || retryRes.SpendUSD != 14.25 {
+		t.Fatalf("expected stale cache recovery to %q ($14.25), got %+v", wantTable, retryRes)
+	}
+}
