@@ -308,7 +308,9 @@ func (s *Server) handleGoogleAICredits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !parsed.ResetAt.IsZero() && parsed.ResetAt.After(now) {
+		l.GoogleAICredits.LiveResetAt = parsed.ResetAt
 		l.GoogleAICredits.CurrentCycleResetAt = parsed.ResetAt
+		l.GoogleAICredits.CurrentCycleStart = parsed.ResetAt.AddDate(0, -1, 0)
 	}
 	snap, saveErr := state.SaveAll(s.opts.LedgerPath, s.opts.StatePath, l, now)
 	s.opts.Lock.Unlock()

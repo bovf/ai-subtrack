@@ -16,7 +16,7 @@ Track monthly AI subscription credits, burn pace, and FIFO expiration windows fo
 | `openai_api` | ChatGPT Pro ($100/$200/$500) | `$100.00 / mo` (configurable) | **Hard cycle reset** (`rollover: false`) | Polls `GET /v1/organization/costs` and `/v1/organization/usage/completions` (requests + tokens). Supports optional prepaid USD balance. |
 | `gcp_credits` | Google AI Ultra ($99.99/mo) | `$40.00 / mo` (or `$100` Ultra 20x) | **12-month FIFO** (`rollover: true`) | Requires linking Google Developer Program benefit to Cloud Billing. Supports `manual` or `bigquery` export plus balance seeding (`set-balance` / `add-bucket`). |
 | `colab_ccu` | Google AI Ultra ($99.99/mo) | `2,000 CCU / mo` | **90-day FIFO** (`rollover: true`, up to ~6,000 CCU banked) | Log sessions with `subtrack log-colab <gpu> <hours>` (`t4: 1.9`, `l4: 4.8`, `g4: 6.5`, `a100: 14.0` CCU/hr, configurable). |
-| `google_ai_credits` | Google AI Ultra ($99.99/mo) | `25,000 AI Credits / mo` (configurable) | **Hard monthly reset** + non-expiring top-up | Tracks Flow / Whisk / Veo AI Credits (`subtrack log-ai-credits <n>`); deducts monthly allotment first, then top-up credits. |
+| `google_ai_credits` | Google AI Ultra ($99.99/mo) | `10,000 AI Credits / mo` (or `25,000` Ultra 20x) | **Hard monthly reset** + non-expiring top-up | Tracks Flow / Whisk / Veo AI Credits (`subtrack log-ai-credits <n>` or 1-click `subtrack sync-flow`); deducts monthly allotment first, then top-up credits. |
 
 ### Subscription Usage Limits (`usage_limits`)
 
@@ -155,7 +155,7 @@ subtrack log-ai-credits 1500
 # Seed previously accumulated rollover balances or top-up credits
 subtrack set-balance gcp_credits 120.00
 subtrack set-balance colab_ccu 4840
-subtrack set-balance --topup 5000 google_ai_credits 25000
+subtrack set-balance --topup 5000 google_ai_credits 10000
 subtrack add-bucket gcp_credits 40.00 2027-08-01
 ```
 

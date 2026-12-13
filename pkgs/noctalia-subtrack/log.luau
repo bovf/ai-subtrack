@@ -44,7 +44,7 @@ local gcpSpendUsd = ""
 -- Tab 2: Set Accumulated Balances inputs (seeded from state.json on open)
 local balGcpUsd = "40"
 local balColabTotal = "2000"
-local balAiMonthly = "25000"
+local balAiMonthly = "10000"
 local balAiTopUp = "0"
 local balOaiRem = "100"
 local balOaiPrepaid = "0"
@@ -111,7 +111,7 @@ local function seedFromState()
 
   local ai = safeTable(pools.google_ai_credits)
   if ai then
-    balAiMonthly = tostring(math.floor(safeNum(ai.remaining, 25000) + 0.5))
+    balAiMonthly = tostring(math.floor(safeNum(ai.remaining, 10000) + 0.5))
     balAiTopUp = tostring(math.floor(safeNum(ai.topup_credits, 0) + 0.5))
   end
 end

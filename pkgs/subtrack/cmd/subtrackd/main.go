@@ -90,17 +90,16 @@ func main() {
 		return nil
 	}
 
-	if err := runCycle(); err != nil {
-		logger.Printf("initial sync failed: %v", err)
-		if once {
+	if once {
+		if err := runCycle(); err != nil {
+			logger.Printf("initial sync failed: %v", err)
 			os.Exit(1)
 		}
-	}
-	if once {
 		return
 	}
 
-	// Start the loopback-only browser bridge (127.0.0.1:47821 by default) for passive & 1-click Flow/OpenAI sync.
+	// Start the loopback-only browser bridge (127.0.0.1:47821 by default) immediately
+	// before the first remote sync so passive & 1-click Flow/OpenAI pushes work right away.
 	var bridgeSrv *bridge.Server
 	if cfg, cfgErr := config.Load(configPath); cfgErr == nil && strings.TrimSpace(cfg.BridgeAddr) != "" {
 		if lp, sp, pErr := resolvePaths(stateDir); pErr == nil {
@@ -120,6 +119,10 @@ func main() {
 				logger.Printf("local browser bridge listening on http://%s", srv.Addr())
 			}
 		}
+	}
+
+	if err := runCycle(); err != nil {
+		logger.Printf("initial sync failed: %v", err)
 	}
 
 	logger.Printf("daemon started (interval=%s)", interval)

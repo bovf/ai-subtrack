@@ -14,7 +14,7 @@ const (
 	OpenAIMonthlyGrantUSD       = 100.00
 	GCPMonthlyGrantUSD          = 40.00
 	ColabMonthlyGrantCCU        = 2000.0
-	GoogleAIMonthlyGrantCredits = 25000.0
+	GoogleAIMonthlyGrantCredits = 10000.0
 
 	OpenAIClaimGraceDays = 7
 	GCPRolloverMonths    = 12
@@ -94,6 +94,7 @@ type GoogleAICreditsLedger struct {
 	CycleStartDay       int       `json:"cycle_start_day"`
 	CurrentCycleStart   time.Time `json:"current_cycle_start"`
 	CurrentCycleResetAt time.Time `json:"current_cycle_reset_at"`
+	LiveResetAt         time.Time `json:"live_reset_at,omitempty"`
 	MonthlyGrantCredits float64   `json:"monthly_grant_credits"`
 	SpentMonthlyCredits float64   `json:"spent_monthly_credits"`
 	TopUpCredits        float64   `json:"topup_credits"`
@@ -431,6 +432,16 @@ func (l *Ledger) AdvanceCycles(now time.Time) {
 	l.GoogleAICredits.CycleStartDay = clampDay(l.GoogleAICredits.CycleStartDay)
 	if l.GoogleAICredits.MonthlyGrantCredits <= 0 {
 		l.GoogleAICredits.MonthlyGrantCredits = GoogleAIMonthlyGrantCredits
+	}
+	if !l.GoogleAICredits.LiveResetAt.IsZero() {
+		if nowUTC.Before(l.GoogleAICredits.LiveResetAt) {
+			l.GoogleAICredits.CurrentCycleResetAt = l.GoogleAICredits.LiveResetAt
+			l.GoogleAICredits.CurrentCycleStart = l.GoogleAICredits.LiveResetAt.AddDate(0, -1, 0)
+			return
+		}
+		// The live-synced reset boundary passed: clear it and roll over cleanly.
+		l.GoogleAICredits.LiveResetAt = time.Time{}
+		l.GoogleAICredits.SpentMonthlyCredits = 0
 	}
 	aiStart, aiReset := CycleBounds(nowUTC, l.GoogleAICredits.CycleStartDay)
 	if l.GoogleAICredits.CurrentCycleResetAt.IsZero() || !nowUTC.Before(l.GoogleAICredits.CurrentCycleResetAt) || !aiStart.Equal(l.GoogleAICredits.CurrentCycleStart) {

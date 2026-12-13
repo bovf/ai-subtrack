@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -137,7 +138,17 @@ func applyConfigToLedger(l *ledger.Ledger, cfg config.Config) {
 	}
 	l.GoogleAICredits.CycleStartDay = cfg.GoogleAICycleStartDay
 	if cfg.GoogleAIMonthlyGrantCred > 0 {
-		l.GoogleAICredits.MonthlyGrantCredits = cfg.GoogleAIMonthlyGrantCred
+		oldGrant := l.GoogleAICredits.MonthlyGrantCredits
+		newGrant := cfg.GoogleAIMonthlyGrantCred
+		if oldGrant > 0 && oldGrant != newGrant && l.GoogleAICredits.SpentMonthlyCredits > 0 {
+			oldRem := math.Max(0, oldGrant-l.GoogleAICredits.SpentMonthlyCredits)
+			if oldRem <= newGrant {
+				l.GoogleAICredits.SpentMonthlyCredits = math.Round((newGrant-oldRem)*100) / 100
+			} else {
+				l.GoogleAICredits.SpentMonthlyCredits = 0
+			}
+		}
+		l.GoogleAICredits.MonthlyGrantCredits = newGrant
 	}
 }
 

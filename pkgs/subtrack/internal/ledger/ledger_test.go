@@ -289,11 +289,59 @@ func TestGoogleAICreditsHardResetAndTopUpSpillover(t *testing.T) {
 		t.Fatalf("expected 0 monthly + 3000 top-up, got %+v", snap.Pools.GoogleAICredits)
 	}
 
-	// Hard monthly reset on Jan 1 refills monthly allotment (25,000) while preserving 3,000 top-up.
+	// Hard monthly reset on Jan 1 refills monthly allotment (10,000) while preserving 3,000 top-up.
 	jan2 := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
 	snapAfter := l.Snapshot(jan2)
-	if snapAfter.Pools.GoogleAICredits.Remaining != 25000 || snapAfter.Pools.GoogleAICredits.TopUpCredits != 3000 {
-		t.Fatalf("expected monthly reset to 25000 preserving 3000 top-up, got %+v", snapAfter.Pools.GoogleAICredits)
+	if snapAfter.Pools.GoogleAICredits.Remaining != 10000 || snapAfter.Pools.GoogleAICredits.TopUpCredits != 3000 {
+		t.Fatalf("expected monthly reset to 10000 preserving 3000 top-up, got %+v", snapAfter.Pools.GoogleAICredits)
+	}
+}
+
+func TestGoogleAICreditsLiveResetAndGrantTierChange(t *testing.T) {
+	dec13 := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	jan11 := time.Date(2027, 1, 11, 12, 44, 49, 0, time.UTC)
+
+	tmp := t.TempDir()
+	ledgerPath := filepath.Join(tmp, "ledger.json")
+	statePath := filepath.Join(tmp, "state.json")
+
+	// Start on 25,000 tier with 9,947 remaining (15,053 spent) and a live Jan 11 reset timestamp.
+	cfg25 := config.Default()
+	cfg25.GoogleAIMonthlyGrantCred = 25000
+	l, _, err := state.LoadOrInitLedger(ledgerPath, cfg25, dec13)
+	if err != nil {
+		t.Fatalf("LoadOrInitLedger failed: %v", err)
+	}
+	if err := l.SetBalance("google_ai_credits", 9947, 0, dec13); err != nil {
+		t.Fatalf("SetBalance failed: %v", err)
+	}
+	l.GoogleAICredits.LiveResetAt = jan11
+	l.GoogleAICredits.CurrentCycleResetAt = jan11
+	l.GoogleAICredits.CurrentCycleStart = jan11.AddDate(0, -1, 0)
+	if _, err := state.SaveAll(ledgerPath, statePath, l, dec13); err != nil {
+		t.Fatalf("SaveAll failed: %v", err)
+	}
+
+	// Switch config to Ultra 5x (10,000/mo): remaining 9,947 and Jan 11 reset must be preserved!
+	cfg10 := config.Default()
+	cfg10.GoogleAIMonthlyGrantCred = 10000
+	reloaded, _, err := state.LoadOrInitLedger(ledgerPath, cfg10, dec13.Add(15*time.Minute))
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	snap := reloaded.Snapshot(dec13.Add(15 * time.Minute))
+	if snap.Pools.GoogleAICredits.Remaining != 9947 || snap.Pools.GoogleAICredits.Total != 10000 {
+		t.Fatalf("expected 9947/10000 preserved across tier switch, got %d/%d",
+			snap.Pools.GoogleAICredits.Remaining, snap.Pools.GoogleAICredits.Total)
+	}
+	if !snap.Pools.GoogleAICredits.ResetAt.Equal(jan11) {
+		t.Fatalf("expected live reset %s preserved, got %s", jan11, snap.Pools.GoogleAICredits.ResetAt)
+	}
+
+	// After Jan 11 reset passes, monthly grant refills to 10,000.
+	snapAfter := reloaded.Snapshot(jan11.Add(time.Hour))
+	if snapAfter.Pools.GoogleAICredits.Remaining != 10000 {
+		t.Fatalf("expected refill to 10000 after live reset passed, got %d", snapAfter.Pools.GoogleAICredits.Remaining)
 	}
 }
 

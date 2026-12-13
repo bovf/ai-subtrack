@@ -106,7 +106,7 @@ func TestBridgeLoopbackGuardAndEndToEndPush(t *testing.T) {
 
 	// 2. Allowed labs.google origin pushing raw nzlxg envelope updates state.json atomically.
 	body, _ := json.Marshal(map[string]any{
-		"raw_envelope": ")]}'\n\n[[\"wrb.fr\",\"nzlxg\",\"[21850,3,8,1,null,25000,[1798761600]]\",null,null,null,\"generic\"]]\n",
+		"raw_envelope": ")]}'\n\n[[\"wrb.fr\",\"nzlxg\",\"[9947,3,8,1,null,10000,[1798761600]]\",null,null,null,\"generic\"]]\n",
 		"source":       "labs.google",
 	})
 	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/bridge/google-ai-credits", bytes.NewReader(body))
@@ -125,8 +125,8 @@ func TestBridgeLoopbackGuardAndEndToEndPush(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadState failed: %v", err)
 	}
-	if snap.Pools.GoogleAICredits.Remaining != 21850 {
-		t.Fatalf("expected state.json Google AI Credits remaining=21850, got %d", snap.Pools.GoogleAICredits.Remaining)
+	if snap.Pools.GoogleAICredits.Remaining != 9947 {
+		t.Fatalf("expected state.json Google AI Credits remaining=9947, got %d", snap.Pools.GoogleAICredits.Remaining)
 	}
 
 	// 3. Userscript install endpoint serves valid JavaScript.

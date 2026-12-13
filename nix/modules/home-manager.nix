@@ -41,6 +41,20 @@ in
       };
     };
 
+    browserBridge = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Install the Chromium/Firefox extension and userscript into ~/.local/share/subtrack/bridge.";
+      };
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgSet.subtrack-bridge;
+        description = "The subtrack-bridge extension and userscript package.";
+      };
+    };
+
     interval = lib.mkOption {
       type = lib.types.str;
       default = "15m";
@@ -89,6 +103,11 @@ in
 
     xdg.dataFile."noctalia/plugins/noctalia-subtrack" = lib.mkIf cfg.noctaliaPlugin.enable {
       source = "${cfg.noctaliaPlugin.package}/share/noctalia/plugins/noctalia-subtrack";
+      recursive = true;
+    };
+
+    xdg.dataFile."subtrack/bridge" = lib.mkIf cfg.browserBridge.enable {
+      source = "${cfg.browserBridge.package}/share/subtrack-bridge";
       recursive = true;
     };
 

@@ -40,6 +40,20 @@ in
       };
     };
 
+    browserBridge = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Install the subtrack-bridge browser extension package in systemPackages.";
+      };
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgSet.subtrack-bridge;
+        description = "The subtrack-bridge extension and userscript package.";
+      };
+    };
+
     interval = lib.mkOption {
       type = lib.types.str;
       default = "15m";
@@ -65,7 +79,8 @@ in
         cfg.package
         cfg.daemonPackage
       ]
-      ++ lib.optional cfg.noctaliaPlugin.enable cfg.noctaliaPlugin.package;
+      ++ lib.optional cfg.noctaliaPlugin.enable cfg.noctaliaPlugin.package
+      ++ lib.optional cfg.browserBridge.enable cfg.browserBridge.package;
 
     systemd.user.services.subtrackd = lib.mkIf (!cfg.useTimer) {
       description = "AI SubTrack Credit Ledger Poller Daemon";

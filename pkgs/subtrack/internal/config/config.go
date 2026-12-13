@@ -20,7 +20,7 @@ const (
 	DefaultGCPMonthlyGrant      = 40.00
 	DefaultColabSyncMode        = "auto"
 	DefaultColabMonthlyGrant    = 2000.0
-	DefaultGoogleAIMonthlyGrant = 25000.0
+	DefaultGoogleAIMonthlyGrant = 10000.0
 	DefaultGoogleAIPlanSyncMode = "auto"
 	DefaultBridgeAddr           = "127.0.0.1:47821"
 	DefaultFlowURL              = "https://labs.google/fx/tools/flow"
@@ -358,9 +358,9 @@ colab_sync_mode = "auto"
 colab_cycle_start_day = 1
 colab_monthly_grant_ccu = 2000
 
-# Google AI Ultra AI Credits for Flow / Whisk / Veo (monthly reset + non-expiring top-up)
+# Google AI Ultra AI Credits for Flow / Whisk / Veo (10,000 for Ultra 5x $99.99/mo; 25,000 for Ultra 20x $199.99/mo)
 google_ai_cycle_start_day = 1
-google_ai_monthly_credits = 25000
+google_ai_monthly_credits = 10000
 
 # Google AI Ultra / Antigravity plan quota limits ("auto" polls agy usage --json or Cloud Code API)
 google_ai_plan_sync_mode = "auto"

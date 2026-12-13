@@ -119,6 +119,7 @@
             pname = "subtrack-bridge";
             version = "1.0.0";
             src = ./pkgs/subtrack-bridge;
+            nativeBuildInputs = [ pkgs.zip ];
             dontBuild = true;
             installPhase = ''
               runHook preInstall
@@ -130,10 +131,12 @@
               cp extension/inject.js extension/content.js extension/background.js \
                 "$out/share/subtrack-bridge/firefox/"
               cp extension/manifest.firefox.json "$out/share/subtrack-bridge/firefox/manifest.json"
+              (cd "$out/share/subtrack-bridge/chromium" && zip -q -r -X "$out/share/subtrack-bridge/subtrack-bridge-chromium.zip" .)
+              (cd "$out/share/subtrack-bridge/firefox" && zip -q -r -X "$out/share/subtrack-bridge/subtrack-bridge-firefox.xpi" .)
               runHook postInstall
             '';
             meta = with lib; {
-              description = "Cross-browser WebExtension and Userscript bridge for ai-subtrack";
+              description = "Cross-browser WebExtension (Chromium/Firefox) and Userscript bridge for ai-subtrack";
               license = licenses.mit;
               platforms = platforms.linux;
             };
@@ -189,6 +192,7 @@
           subtrack = packages.subtrack;
           subtrackd = packages.subtrackd;
           noctalia-subtrack = packages.noctalia-subtrack;
+          subtrack-bridge = packages.subtrack-bridge;
 
           noctalia-luau-parse = pkgs.runCommand "noctalia-luau-parse" {
             nativeBuildInputs = [ pkgs.luau ];

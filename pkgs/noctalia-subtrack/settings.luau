@@ -55,7 +55,7 @@ local colabSyncMode = "auto"
 local colabCycleDay = "1"
 local colabMonthlyGrant = "2000"
 local googleAiCycleDay = "1"
-local googleAiMonthlyCredits = "25000"
+local googleAiMonthlyCredits = "10000"
 local googleAiPlanSyncMode = "auto"
 local agyBin = ""
 local bridgeAddr = "127.0.0.1:47821"
@@ -167,7 +167,7 @@ local function resetDefaults()
   colabCycleDay = "1"
   colabMonthlyGrant = "2000"
   googleAiCycleDay = "1"
-  googleAiMonthlyCredits = "25000"
+  googleAiMonthlyCredits = "10000"
   googleAiPlanSyncMode = "auto"
   agyBin = ""
   bridgeAddr = "127.0.0.1:47821"
@@ -419,7 +419,7 @@ local function buildConfigToml(): (string?, string?)
 
   local aiGrant = tonumber(trim(googleAiMonthlyCredits))
   if not aiGrant or aiGrant <= 0 then
-    return nil, "Google AI monthly credits must be positive (e.g. 25000)."
+    return nil, "Google AI monthly credits must be positive (e.g. 10000 or 25000)."
   end
 
   local gcpDayNum = tonumber(trim(gcpCycleDay)) or 1
@@ -658,7 +658,7 @@ local function render()
         ui.input({
           key = "ai-grant-" .. tostring(formRev),
           value = googleAiMonthlyCredits,
-          placeholder = "25000",
+          placeholder = "10000",
           fontSize = 12,
           controlSize = "sm",
           onChange = "onAiGrantChanged",

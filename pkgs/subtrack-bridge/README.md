@@ -27,7 +27,15 @@ Your userscript manager will prompt to install `subtrack-bridge.user.js` in one 
 ### Brave / Chrome / Chromium / Vivaldi / Edge
 1. Open `brave://extensions` (or `chrome://extensions`).
 2. Enable **Developer mode**.
-3. Click **Load unpacked** and select `pkgs/subtrack-bridge/extension/`.
+3. Click **Load unpacked** and select `pkgs/subtrack-bridge/extension/` (or `~/.local/share/subtrack/bridge/chromium/` when installed via Home Manager / `nix build .#subtrack-bridge`).
+
+### Nix Flake Packaging
+`nix build .#subtrack-bridge` produces:
+- `share/subtrack-bridge/chromium/` — unpacked Chromium/Brave MV3 extension
+- `share/subtrack-bridge/subtrack-bridge-chromium.zip` — packaged Chromium archive
+- `share/subtrack-bridge/firefox/` — unpacked Firefox/Zen MV3 extension
+- `share/subtrack-bridge/subtrack-bridge-firefox.xpi` — packaged Firefox XPI archive
+- `share/subtrack-bridge/subtrack-bridge.user.js` — universal userscript
 
 ### Firefox / Zen / LibreWolf
 1. Copy `extension/manifest.firefox.json` over `manifest.json` in a scratch folder (or use the `subtrack-bridge` flake package).
