@@ -110,6 +110,12 @@ func run(args []string) error {
 		return runSetBalance(cfg, ledgerPath, statePath, rest[1:])
 	case "add-bucket":
 		return runAddBucket(cfg, ledgerPath, statePath, rest[1:])
+	case "login":
+		return runLogin(cfg, stateDir, ledgerPath, statePath, rest[1:])
+	case "logout":
+		return runLogout(stateDir, rest[1:])
+	case "auth-status":
+		return runAuthStatus(stateDir, jsonOut)
 	case "init-config":
 		return runInitConfig(configPath)
 	case "help":
@@ -389,6 +395,161 @@ func runAddBucket(cfg config.Config, ledgerPath, statePath string, args []string
 	return nil
 }
 
+func runLogin(cfg config.Config, stateDir, ledgerPath, statePath string, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: subtrack login <colab|gcp>")
+	}
+	provider := strings.ToLower(strings.TrimSpace(args[0]))
+	if provider != "colab" && provider != "gcp" {
+		return fmt.Errorf("unknown login provider %q (expected colab or gcp)", args[0])
+	}
+
+	statusPath, err := providers.AuthStatusPath(stateDir)
+	if err != nil {
+		return err
+	}
+
+	writeStatus := func(mutate func(*providers.AuthStatusFile)) {
+		st := providers.InspectAuthStatus(stateDir)
+		mutate(&st)
+		st.UpdatedAt = time.Now().UTC()
+		_ = state.WriteAtomic(statusPath, st)
+	}
+
+	// Mark pending immediately so Noctalia Settings shows "Waiting for browser sign-in…".
+	writeStatus(func(st *providers.AuthStatusFile) {
+		pState := providers.ProviderAuthState{
+			State:     "pending",
+			Detail:    "Waiting for browser sign-in…",
+			UpdatedAt: time.Now().UTC(),
+		}
+		if provider == "colab" {
+			st.Colab = pState
+		} else {
+			st.GCP = pState
+		}
+	})
+
+	fmt.Printf("Opening browser for Google %s OAuth sign-in...\n", strings.ToUpper(provider))
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	credsPath, email, loginErr := providers.RunGoogleOAuthLogin(ctx, provider, os.Stdout, os.Stderr)
+	if loginErr != nil {
+		writeStatus(func(st *providers.AuthStatusFile) {
+			pState := providers.ProviderAuthState{
+				State:     "error",
+				Error:     loginErr.Error(),
+				UpdatedAt: time.Now().UTC(),
+			}
+			if provider == "colab" {
+				st.Colab = pState
+			} else {
+				st.GCP = pState
+			}
+		})
+		return loginErr
+	}
+
+	discoveredTable := ""
+	detail := "Connected"
+	if provider == "gcp" {
+		if tok, _, tErr := providers.ResolveGoogleAccessToken(ctx, nil, "", "gcp"); tErr == nil && tok != "" {
+			discCtx, discCancel := context.WithTimeout(ctx, 12*time.Second)
+			discoveredTable = providers.DiscoverGCPBillingTable(discCtx, nil, tok)
+			discCancel()
+			if discoveredTable != "" {
+				detail = "Found BigQuery export: " + discoveredTable
+			}
+		}
+	}
+
+	// Immediately run a sync cycle so live Colab CCUs / GCP spend appear right away.
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer syncCancel()
+	if summary, sErr := providers.SyncOnce(syncCtx, cfg, ledgerPath, statePath, time.Now()); sErr == nil {
+		if provider == "colab" && summary.Colab.Configured {
+			detail = fmt.Sprintf("%.0f CCU (%.1f/hr, %d VMs)",
+				summary.Colab.CurrentBalance, summary.Colab.ConsumptionRateHourly, summary.Colab.AssignmentsCount)
+		}
+	}
+
+	writeStatus(func(st *providers.AuthStatusFile) {
+		pState := providers.ProviderAuthState{
+			State:      "connected",
+			Email:      email,
+			Detail:     detail,
+			CredsPath:  credsPath,
+			Discovered: discoveredTable,
+			UpdatedAt:  time.Now().UTC(),
+		}
+		if provider == "colab" {
+			st.Colab = pState
+		} else {
+			st.GCP = pState
+		}
+	})
+
+	if email != "" {
+		fmt.Printf("Signed in to Google %s as %s (%s)\n", strings.ToUpper(provider), email, detail)
+	} else {
+		fmt.Printf("Signed in to Google %s (%s)\n", strings.ToUpper(provider), detail)
+	}
+	return nil
+}
+
+func runLogout(stateDir string, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: subtrack logout <colab|gcp>")
+	}
+	provider := strings.ToLower(strings.TrimSpace(args[0]))
+	if err := providers.LogoutGoogleProvider(provider); err != nil {
+		return err
+	}
+	if statusPath, err := providers.AuthStatusPath(stateDir); err == nil {
+		st := providers.InspectAuthStatus(stateDir)
+		disconnected := providers.ProviderAuthState{State: "disconnected", UpdatedAt: time.Now().UTC()}
+		if provider == "colab" {
+			st.Colab = disconnected
+		} else {
+			st.GCP = disconnected
+		}
+		st.UpdatedAt = time.Now().UTC()
+		_ = state.WriteAtomic(statusPath, st)
+	}
+	fmt.Printf("Signed out of Google %s\n", strings.ToUpper(provider))
+	return nil
+}
+
+func runAuthStatus(stateDir string, jsonOut bool) error {
+	st := providers.InspectAuthStatus(stateDir)
+	if statusPath, err := providers.AuthStatusPath(stateDir); err == nil {
+		_ = state.WriteAtomic(statusPath, st)
+	}
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(st)
+	}
+	fmt.Printf("Colab OAuth : %s", st.Colab.State)
+	if st.Colab.Email != "" {
+		fmt.Printf(" (%s)", st.Colab.Email)
+	}
+	if st.Colab.Detail != "" {
+		fmt.Printf(" · %s", st.Colab.Detail)
+	}
+	fmt.Println()
+	fmt.Printf("GCP OAuth   : %s", st.GCP.State)
+	if st.GCP.Email != "" {
+		fmt.Printf(" (%s)", st.GCP.Email)
+	}
+	if st.GCP.Discovered != "" {
+		fmt.Printf(" · BQ table: %s", st.GCP.Discovered)
+	}
+	fmt.Println()
+	return nil
+}
+
 func runInitConfig(configPath string) error {
 	path := configPath
 	if path == "" {
@@ -515,6 +676,9 @@ Usage:
   subtrack log-ai-credits <credits>                    Deduct Google AI Credits (Flow/Veo; monthly then top-up)
   subtrack set-balance [--extra <n>] <pool> <amount>   Seed real/accumulated balance for any pool
   subtrack add-bucket <gcp_credits|colab_ccu> <amt> <YYYY-MM-DD>  Add an existing FIFO batch with expiry
+  subtrack login <colab|gcp>                           Sign in via Google OAuth browser flow (isolated ADC)
+  subtrack logout <colab|gcp>                          Remove saved OAuth credentials for Colab or GCP
+  subtrack auth-status                                 Show Google Colab & GCP OAuth connection status
   subtrack init-config                                 Write starter ~/.config/subtrack/config.toml
 
 Flags:

@@ -93,8 +93,8 @@ func (c *GCPClient) FetchMonthlySpend(ctx context.Context, now time.Time) (GCPSp
 		c.BQTable, invoiceMonth,
 	)
 
-	// Strategy 1: BigQuery REST API via GCP_ACCESS_TOKEN, Google ADC JSON, or `gcloud`.
-	token, _, tokErr := ResolveGoogleAccessToken(ctx, c.HTTPClient, c.GoogleTokenURL, "GCP_ACCESS_TOKEN")
+	// Strategy 1: BigQuery REST API via GCP_ACCESS_TOKEN, dedicated GCP ADC, global ADC, or `gcloud`.
+	token, _, tokErr := ResolveGoogleAccessToken(ctx, c.HTTPClient, c.GoogleTokenURL, "gcp", "GCP_ACCESS_TOKEN")
 	if tokErr != nil {
 		return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey}, tokErr
 	}
@@ -249,4 +249,108 @@ func parseAnyFloat(raw any) (float64, error) {
 
 func round2USD(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// DiscoverGCPBillingTable attempts to locate an existing gcp_billing_export_v1_* BigQuery
+// table across the signed-in user's accessible GCP projects (best-effort, returns "" if none).
+func DiscoverGCPBillingTable(ctx context.Context, httpClient *http.Client, accessToken string) string {
+	if strings.TrimSpace(accessToken) == "" {
+		return ""
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 10 * time.Second}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://cloudresourcemanager.googleapis.com/v1/projects?pageSize=20", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+
+	var projResp struct {
+		Projects []struct {
+			ProjectID      string `json:"projectId"`
+			LifecycleState string `json:"lifecycleState"`
+		} `json:"projects"`
+	}
+	if json.Unmarshal(body, &projResp) != nil {
+		return ""
+	}
+
+	for _, proj := range projResp.Projects {
+		if proj.ProjectID == "" || (proj.LifecycleState != "" && proj.LifecycleState != "ACTIVE") {
+			continue
+		}
+		dsReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			fmt.Sprintf("https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets?maxResults=20", proj.ProjectID), nil)
+		if err != nil {
+			continue
+		}
+		dsReq.Header.Set("Authorization", "Bearer "+accessToken)
+		dsResp, err := httpClient.Do(dsReq)
+		if err != nil {
+			continue
+		}
+		dsBody, _ := io.ReadAll(io.LimitReader(dsResp.Body, 1<<20))
+		_ = dsResp.Body.Close()
+		if dsResp.StatusCode < 200 || dsResp.StatusCode >= 300 {
+			continue
+		}
+		var dsList struct {
+			Datasets []struct {
+				DatasetReference struct {
+					DatasetID string `json:"datasetId"`
+				} `json:"datasetReference"`
+			} `json:"datasets"`
+		}
+		if json.Unmarshal(dsBody, &dsList) != nil {
+			continue
+		}
+		for _, ds := range dsList.Datasets {
+			dsID := ds.DatasetReference.DatasetID
+			if dsID == "" {
+				continue
+			}
+			tbReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
+				fmt.Sprintf("https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets/%s/tables?maxResults=30", proj.ProjectID, dsID), nil)
+			if err != nil {
+				continue
+			}
+			tbReq.Header.Set("Authorization", "Bearer "+accessToken)
+			tbResp, err := httpClient.Do(tbReq)
+			if err != nil {
+				continue
+			}
+			tbBody, _ := io.ReadAll(io.LimitReader(tbResp.Body, 1<<20))
+			_ = tbResp.Body.Close()
+			if tbResp.StatusCode < 200 || tbResp.StatusCode >= 300 {
+				continue
+			}
+			var tbList struct {
+				Tables []struct {
+					TableReference struct {
+						TableID string `json:"tableId"`
+					} `json:"tableReference"`
+				} `json:"tables"`
+			}
+			if json.Unmarshal(tbBody, &tbList) != nil {
+				continue
+			}
+			for _, tb := range tbList.Tables {
+				if strings.HasPrefix(tb.TableReference.TableID, "gcp_billing_export_v1_") {
+					return fmt.Sprintf("%s.%s.%s", proj.ProjectID, dsID, tb.TableReference.TableID)
+				}
+			}
+		}
+	}
+	return ""
 }

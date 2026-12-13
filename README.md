@@ -129,6 +129,12 @@ subtrack --json
 #   [r] force sync now      [o] open billing   [q] quit
 subtrack -w
 
+# OAuth sign-in for automatic Google Colab & Google Cloud (BigQuery) polling
+subtrack login colab
+subtrack login gcp
+subtrack auth-status
+subtrack logout colab
+
 # Mutations (all atomically rewrite ~/.local/state/subtrack/state.json immediately)
 subtrack sync
 subtrack claim openai_api

@@ -1,11 +1,15 @@
 --!nonstrict
 -- AI SubTrack Settings Window (Noctalia Shell Plugin API v3)
--- Centered floating panel for editing ~/.config/subtrack/config.toml:
--- OpenAI billing cycle & monthly grant + Admin API key (masked),
--- GCP billing mode & monthly grant, Google AI Credits tier, and Watch TUI launcher.
+-- Centered floating panel for:
+--   1. 1-click Google OAuth logins (Google Colab live CCUs + Google Cloud BigQuery)
+--   2. OpenAI Pro billing cycle, monthly grant, and masked Admin API key
+--   3. Google AI Ultra monthly grants & GCP BigQuery export configuration
+--   4. Watch TUI terminal launcher command
 
 local CONFIG_DIR = "~/.config/subtrack"
 local CONFIG_PATH = "~/.config/subtrack/config.toml"
+local AUTH_STATUS_PATH = "~/.local/state/subtrack/auth_status.json"
+local AUTH_POLL_MS = 2000
 
 local OPENAI_ADMIN_KEYS_URL = "https://platform.openai.com/settings/organization/admin-keys"
 local OPENAI_BILLING_URL = "https://platform.openai.com/settings/organization/billing/overview"
@@ -29,6 +33,11 @@ local formRev = 0
 local keyFieldRev = 0
 local showApiKey = false
 local envKeyPresent = false
+
+-- OAuth account states (loaded from auth_status.json)
+local colabAuth: any = { state = "disconnected", email = "", detail = "", error = "" }
+local gcpAuth: any = { state = "disconnected", email = "", detail = "", error = "", discovered_bq_table = "" }
+local lastAuthSignature = ""
 
 local openaiApiKey = ""
 local openaiCycleDay = "1"
@@ -57,6 +66,20 @@ local saving = false
 
 local function trim(s: string): string
   return (string.match(s, "^%s*(.-)%s*$") or "")
+end
+
+local function safeStr(v: any, fallback: string): string
+  if type(v) == "string" then
+    return v
+  end
+  return fallback
+end
+
+local function safeTable(v: any): any
+  if type(v) == "table" then
+    return v
+  end
+  return nil
 end
 
 local function stripComment(line: string): string
@@ -132,6 +155,70 @@ local function resetDefaults()
     g4 = "6.5",
     a100 = "14.0",
   }
+end
+
+local function bumpSharedRevision()
+  local rev = noctalia.state.get("subtrack.rev")
+  local n = type(rev) == "number" and rev or 0
+  noctalia.state.set("subtrack.rev", n + 1)
+end
+
+local function loadAuthStatusFromDisk(): boolean
+  local prevColabState = safeStr(colabAuth.state, "disconnected")
+  local prevGcpState = safeStr(gcpAuth.state, "disconnected")
+
+  local raw = noctalia.readFile(AUTH_STATUS_PATH)
+  if type(raw) == "string" and raw ~= "" then
+    local decoded = noctalia.json.decode(raw)
+    if type(decoded) == "table" then
+      local c = safeTable(decoded.colab)
+      if c then
+        colabAuth = {
+          state = safeStr(c.state, "disconnected"),
+          email = safeStr(c.email, ""),
+          detail = safeStr(c.detail, ""),
+          error = safeStr(c.error, ""),
+        }
+      end
+      local g = safeTable(decoded.gcp)
+      if g then
+        gcpAuth = {
+          state = safeStr(g.state, "disconnected"),
+          email = safeStr(g.email, ""),
+          detail = safeStr(g.detail, ""),
+          error = safeStr(g.error, ""),
+          discovered_bq_table = safeStr(g.discovered_bq_table, ""),
+        }
+      end
+    end
+  end
+
+  -- Notify & refresh dashboard when a pending OAuth sign-in transitions to connected.
+  if prevColabState == "pending" and colabAuth.state == "connected" then
+    local who = colabAuth.email ~= "" and (" (" .. colabAuth.email .. ")") or ""
+    noctalia.notify("AI SubTrack", "Signed in to Google Colab" .. who)
+    bumpSharedRevision()
+  end
+  if prevGcpState == "pending" and gcpAuth.state == "connected" then
+    local who = gcpAuth.email ~= "" and (" (" .. gcpAuth.email .. ")") or ""
+    noctalia.notify("AI SubTrack", "Signed in to Google Cloud" .. who)
+    if gcpAuth.discovered_bq_table ~= "" and trim(gcpBqTable) == "" then
+      gcpBqTable = gcpAuth.discovered_bq_table
+      gcpModeIndex = 1
+      formRev = formRev + 1
+    end
+    bumpSharedRevision()
+  end
+
+  local sig = table.concat({
+    colabAuth.state, colabAuth.email, colabAuth.detail, colabAuth.error,
+    gcpAuth.state, gcpAuth.email, gcpAuth.detail, gcpAuth.error, gcpAuth.discovered_bq_table,
+  }, "|")
+  if sig ~= lastAuthSignature then
+    lastAuthSignature = sig
+    return true
+  end
+  return false
 end
 
 local function loadConfigFromDisk()
@@ -297,12 +384,6 @@ local function buildConfigToml(): (string?, string?)
   return table.concat(lines, "\n"), nil
 end
 
-local function bumpSharedRevision()
-  local rev = noctalia.state.get("subtrack.rev")
-  local n = type(rev) == "number" and rev or 0
-  noctalia.state.set("subtrack.rev", n + 1)
-end
-
 local function fieldLabel(text: string, hint: string?)
   if hint and hint ~= "" then
     return ui.row({ justify = "space_between", align = "center" }, {
@@ -319,6 +400,75 @@ local function openExternalUrl(url: string)
   end
   local quoted = "'" .. string.gsub(url, "'", "'\\''") .. "'"
   noctalia.runAsync("xdg-open " .. quoted)
+end
+
+local function renderOAuthRow(title: string, subtitleDisconnected: string, auth: any, loginHandler: string, logoutHandler: string)
+  local st = safeStr(auth.state, "disconnected")
+  local email = safeStr(auth.email, "")
+  local detail = safeStr(auth.detail, "")
+  local errMsg = safeStr(auth.error, "")
+
+  local dotColor = TEXT_MUTED
+  local subText = subtitleDisconnected
+  local subColor = TEXT_MUTED
+  local btnText = "Sign in"
+  local btnVariant = "primary"
+  local btnHandler = loginHandler
+  local btnEnabled = true
+
+  if st == "connected" then
+    dotColor = EMERALD
+    subColor = EMERALD
+    if email ~= "" and detail ~= "" and detail ~= "Connected" then
+      subText = email .. " · " .. detail
+    elseif email ~= "" then
+      subText = "Connected · " .. email
+    elseif detail ~= "" then
+      subText = "Connected · " .. detail
+    else
+      subText = "Connected"
+    end
+    btnText = "Sign out"
+    btnVariant = "outline"
+    btnHandler = logoutHandler
+  elseif st == "pending" then
+    dotColor = AMBER
+    subColor = AMBER
+    subText = "Waiting for browser sign-in…"
+    btnText = "Signing in…"
+    btnVariant = "outline"
+    btnEnabled = false
+  elseif st == "error" then
+    dotColor = RED
+    subColor = RED
+    subText = errMsg ~= "" and errMsg or "Sign-in failed — try again"
+    btnText = "Retry"
+    btnVariant = "primary"
+  end
+
+  return ui.row({ justify = "space_between", align = "center", gap = 8 }, {
+    ui.column({ gap = 2, flexGrow = 1 }, {
+      ui.row({ gap = 6, align = "center" }, {
+        ui.box({ width = 7, height = 7, radius = 4, fill = dotColor }),
+        ui.label({ text = title, fontSize = 11, fontWeight = "semibold", color = TEXT_PRIMARY }),
+      }),
+      ui.label({
+        text = subText,
+        fontSize = 10,
+        color = subColor,
+        maxLines = 2,
+      }),
+    }),
+    ui.button({
+      text = btnText,
+      fontSize = 11,
+      height = 28,
+      variant = btnVariant,
+      contentAlign = "center",
+      enabled = btnEnabled,
+      onClick = btnHandler,
+    }),
+  })
 end
 
 local function render()
@@ -404,6 +554,39 @@ local function render()
   local apiKeyPlaceholder = envKeyPresent and "Overridden by OPENAI_ADMIN_KEY env var" or "sk-admin-..."
 
   local scrollChildren: { any } = {
+    -- Card 0: 1-Click Google OAuth Logins (Colab + GCP)
+    ui.column({
+      fill = CARD_BG,
+      border = BORDER,
+      borderWidth = 1,
+      radius = 8,
+      padding = 12,
+      gap = 9,
+      align = "stretch",
+    }, {
+      ui.label({
+        text = "Google OAuth Logins (Auto-Sync)",
+        fontSize = 12,
+        fontWeight = "semibold",
+        color = TEXT_PRIMARY,
+      }),
+      renderOAuthRow(
+        "Google Colab",
+        "Auto-sync live CCUs & active GPU burn rate",
+        colabAuth,
+        "onLoginColabClicked",
+        "onLogoutColabClicked"
+      ),
+      ui.separator({ color = BORDER, thickness = 1 }),
+      renderOAuthRow(
+        "Google Cloud (GCP)",
+        "Auto-sync BigQuery billing & promo credits",
+        gcpAuth,
+        "onLoginGcpClicked",
+        "onLogoutGcpClicked"
+      ),
+    }),
+
     -- Card 1: OpenAI Pro
     ui.column({
       fill = CARD_BG,
@@ -609,6 +792,43 @@ local function render()
   }, rootChildren))
 end
 
+-- ── OAuth Sign-In / Sign-Out Handlers ───────────────────────────────────────
+
+function onLoginColabClicked()
+  colabAuth = { state = "pending", email = "", detail = "Waiting for browser sign-in…", error = "" }
+  statusError = nil
+  statusInfo = "Browser opened for Google Colab sign-in — approve access to start auto-sync."
+  render()
+  -- Detached fire-and-forget launch (no 60s timeout cap during 2FA); update() polls auth_status.json.
+  noctalia.runAsync("subtrack login colab")
+end
+
+function onLogoutColabClicked()
+  noctalia.runAsync("subtrack logout colab", function(_res)
+    colabAuth = { state = "disconnected", email = "", detail = "", error = "" }
+    loadAuthStatusFromDisk()
+    bumpSharedRevision()
+    render()
+  end, 15000)
+end
+
+function onLoginGcpClicked()
+  gcpAuth = { state = "pending", email = "", detail = "Waiting for browser sign-in…", error = "", discovered_bq_table = "" }
+  statusError = nil
+  statusInfo = "Browser opened for Google Cloud sign-in — approve access to enable BigQuery sync."
+  render()
+  noctalia.runAsync("subtrack login gcp")
+end
+
+function onLogoutGcpClicked()
+  noctalia.runAsync("subtrack logout gcp", function(_res)
+    gcpAuth = { state = "disconnected", email = "", detail = "", error = "", discovered_bq_table = "" }
+    loadAuthStatusFromDisk()
+    bumpSharedRevision()
+    render()
+  end, 15000)
+end
+
 -- ── Input & Button Handlers (named globals for plugin_api = 3) ──────────────
 
 function onCycleDayChanged(val)
@@ -734,12 +954,30 @@ end
 -- ── Panel Lifecycle ─────────────────────────────────────────────────────────
 
 function onOpen(_context)
+  noctalia.setUpdateInterval(AUTH_POLL_MS)
   showApiKey = false
   saving = false
   statusError = nil
   statusInfo = nil
+  lastAuthSignature = ""
   loadConfigFromDisk()
+  loadAuthStatusFromDisk()
+  -- Refresh auth_status.json asynchronously so any CLI login/logout reflects immediately.
+  noctalia.runAsync("subtrack auth-status", function(_res)
+    if loadAuthStatusFromDisk() then
+      render()
+    end
+  end, 10000)
   formRev = formRev + 1
   keyFieldRev = keyFieldRev + 1
   render()
+end
+
+function update()
+  if loadAuthStatusFromDisk() then
+    if colabAuth.state ~= "pending" and gcpAuth.state ~= "pending" and not saving then
+      statusInfo = nil
+    end
+    render()
+  end
 end

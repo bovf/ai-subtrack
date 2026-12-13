@@ -83,8 +83,8 @@ func (c *ColabClient) FetchLiveBalance(ctx context.Context) (ColabBalanceResult,
 		// Fall through to direct OAuth API if `colab` exists for another tool or isn't logged in.
 	}
 
-	// Strategy 2: Direct GET /tun/m/ccu-info using COLAB_ACCESS_TOKEN or Google ADC / gcloud.
-	token, _, tokErr := ResolveGoogleAccessToken(ctx, c.HTTPClient, c.GoogleTokenURL, "COLAB_ACCESS_TOKEN")
+	// Strategy 2: Direct GET /tun/m/ccu-info using COLAB_ACCESS_TOKEN, dedicated Colab ADC, or global ADC/gcloud.
+	token, _, tokErr := ResolveGoogleAccessToken(ctx, c.HTTPClient, c.GoogleTokenURL, "colab", "COLAB_ACCESS_TOKEN")
 	if tokErr != nil {
 		return ColabBalanceResult{Mode: c.Mode, Configured: true}, tokErr
 	}

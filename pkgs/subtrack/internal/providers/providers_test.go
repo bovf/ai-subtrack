@@ -235,3 +235,52 @@ func TestGoogleADCOAuthRefreshAndGCPPromotionalCredits(t *testing.T) {
 		t.Fatalf("unexpected GCP ADC/credits result: %+v", res)
 	}
 }
+
+func TestPerProviderADCIsolationAndUserInfo(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("SUBTRACK_CONFIG", "")
+	t.Setenv("COLAB_ACCESS_TOKEN", "")
+	t.Setenv("GCP_ACCESS_TOKEN", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+
+	colabPath, err := providers.SubtrackProviderADCPath("colab")
+	if err != nil {
+		t.Fatalf("SubtrackProviderADCPath failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(colabPath), 0o700); err != nil {
+		t.Fatalf("mkdir colab auth dir: %v", err)
+	}
+	adcJSON := `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"1//colab-only"}`
+	if err := os.WriteFile(colabPath, []byte(adcJSON), 0o600); err != nil {
+		t.Fatalf("write colab ADC: %v", err)
+	}
+
+	// Verify InspectAuthStatus sees Colab connected and GCP disconnected.
+	st := providers.InspectAuthStatus(t.TempDir())
+	if st.Colab.State != "connected" || st.GCP.State != "disconnected" {
+		t.Fatalf("expected colab=connected gcp=disconnected, got colab=%s gcp=%s", st.Colab.State, st.GCP.State)
+	}
+
+	// Verify FetchGoogleUserEmail parses OIDC email cleanly.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ya29.test" {
+			t.Errorf("unexpected auth: %q", r.Header.Get("Authorization"))
+		}
+		_, _ = w.Write([]byte(`{"email":"demo@example.com","email_verified":true}`))
+	}))
+	defer srv.Close()
+
+	email, err := providers.FetchGoogleUserEmail(context.Background(), srv.Client(), srv.URL, "ya29.test")
+	if err != nil || email != "demo@example.com" {
+		t.Fatalf("unexpected userinfo result: email=%q err=%v", email, err)
+	}
+
+	// Verify LogoutGoogleProvider removes colab ADC cleanly.
+	if err := providers.LogoutGoogleProvider("colab"); err != nil {
+		t.Fatalf("LogoutGoogleProvider failed: %v", err)
+	}
+	if _, statErr := os.Stat(colabPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected colab ADC removed after logout")
+	}
+}
