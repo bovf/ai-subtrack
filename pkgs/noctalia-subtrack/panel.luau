@@ -277,10 +277,12 @@ local function loadState()
   lastError = nil
 end
 
--- Renders a 6px emerald progress bar with a crisp 2px vertical white Pace Target tick marker.
-local function buildPaceProgressBar(usedRatio: number, paceRatio: number)
-  local used = clamp(usedRatio, 0, 1)
-  local pace = clamp(paceRatio, 0, 1)
+-- Renders a 6px remaining-credits bar with a crisp 2px vertical white Pace Target
+-- tick at ideal remaining (1 - elapsed/cycle). Excess unburned balance past the
+-- pace tick highlights in warm amber when status is UNDER_BURNING.
+local function buildPaceProgressBar(remRatio: number, idealRemRatio: number, underBurning: boolean)
+  local rem = clamp(remRatio, 0, 1)
+  local target = clamp(idealRemRatio, 0, 1)
   local segments: { any } = {}
 
   local function pushSeg(weight: number, fill: string, leftCap: boolean, rightCap: boolean)
@@ -303,16 +305,17 @@ local function buildPaceProgressBar(usedRatio: number, paceRatio: number)
     radius = 1,
   })
 
-  if used <= pace then
-    pushSeg(used, EMERALD, true, false)
-    pushSeg(pace - used, BORDER, used <= 0.002, false)
+  if rem <= target then
+    pushSeg(rem, EMERALD, true, false)
+    pushSeg(target - rem, BORDER, rem <= 0.002, false)
     table.insert(segments, tick)
-    pushSeg(1 - pace, BORDER, false, true)
+    pushSeg(1 - target, BORDER, false, true)
   else
-    pushSeg(pace, EMERALD, true, false)
+    local excessColor = underBurning and AMBER or EMERALD
+    pushSeg(target, EMERALD, true, false)
     table.insert(segments, tick)
-    pushSeg(used - pace, EMERALD, false, false)
-    pushSeg(1 - used, BORDER, false, true)
+    pushSeg(rem - target, excessColor, false, rem >= 0.998)
+    pushSeg(1 - rem, BORDER, false, true)
   end
 
   return ui.row({
@@ -440,7 +443,7 @@ local function renderOpenAICard(oai: any, codex: any)
         }),
       }),
     }),
-    buildPaceProgressBar(usedPct / 100, paceTarget / total),
+    buildPaceProgressBar(clamp(remaining / total, 0, 1), clamp(1 - (paceTarget / total), 0, 1), status == "UNDER_BURNING"),
     ui.row({ justify = "space_between", align = "center" }, {
       ui.label({
         text = leftText,
