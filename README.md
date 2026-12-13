@@ -13,9 +13,10 @@ Track monthly AI subscription credits, burn pace, and FIFO expiration windows fo
 
 | Pool | Subscription | Monthly Grant | Rollover / Expiry | Notes |
 | --- | --- | --- | --- | --- |
-| `openai_api` | ChatGPT Pro ($100/mo) | `$100.00 / mo` | **Hard cycle reset** (`rollover: false`) | One-time manual claim after initial 7-day mark, auto-renews monthly. Flags `UNDER_BURNING` when `days_left <= 7` & `remaining > 20%`, or >15% behind ideal burn pace. |
-| `gcp_credits` | Google AI Ultra ($99.99/mo) | `$40.00 / mo` | **12-month FIFO** (`rollover: true`) | Requires linking Google Developer Program benefit to Cloud Billing. Supports `manual` or `bigquery` billing export. |
+| `openai_api` | ChatGPT Pro ($100/$200/$500) | `$100.00 / mo` (configurable) | **Hard cycle reset** (`rollover: false`) | Polls `GET /v1/organization/costs` and `/v1/organization/usage/completions` (requests + tokens). Supports optional prepaid USD balance. |
+| `gcp_credits` | Google AI Ultra ($99.99/mo) | `$40.00 / mo` (or `$100` Ultra 20x) | **12-month FIFO** (`rollover: true`) | Requires linking Google Developer Program benefit to Cloud Billing. Supports `manual` or `bigquery` export plus balance seeding (`set-balance` / `add-bucket`). |
 | `colab_ccu` | Google AI Ultra ($99.99/mo) | `2,000 CCU / mo` | **90-day FIFO** (`rollover: true`, up to ~6,000 CCU banked) | Log sessions with `subtrack log-colab <gpu> <hours>` (`t4: 1.9`, `l4: 4.8`, `g4: 6.5`, `a100: 14.0` CCU/hr, configurable). |
+| `google_ai_credits` | Google AI Ultra ($99.99/mo) | `25,000 AI Credits / mo` (configurable) | **Hard monthly reset** + non-expiring top-up | Tracks Flow / Whisk / Veo AI Credits (`subtrack log-ai-credits <n>`); deducts monthly allotment first, then top-up credits. |
 
 ---
 
@@ -133,6 +134,13 @@ subtrack claim openai_api
 subtrack claim gcp_credits
 subtrack log-colab a100 2.5
 subtrack log-gcp 8.50
+subtrack log-ai-credits 1500
+
+# Seed previously accumulated rollover balances or top-up credits
+subtrack set-balance gcp_credits 120.00
+subtrack set-balance colab_ccu 4840
+subtrack set-balance --topup 5000 google_ai_credits 25000
+subtrack add-bucket gcp_credits 40.00 2027-08-01
 ```
 
 ---
@@ -151,7 +159,8 @@ noctalia msg plugins enable local/noctalia-subtrack
 Then add the **AI SubTrack** widget (`local/noctalia-subtrack:bar`) to your Noctalia bar in Settings (or toggle the panels directly):
 
 - Popout dashboard: `noctalia msg panel-toggle local/noctalia-subtrack:panel` (left-click bar pill)
-- Settings window (billing cycle, masked OpenAI Admin API key, GCP mode, terminal command): `noctalia msg panel-toggle local/noctalia-subtrack:settings` (right-click bar pill or click the `⚙` icon in the panel header)
+- Log Usage & Set Accumulated Balances: `noctalia msg panel-toggle local/noctalia-subtrack:log` (click **Log / Bal** in panel footer)
+- Settings window (billing cycle, grant tiers, masked OpenAI Admin API key, GCP mode, terminal command): `noctalia msg panel-toggle local/noctalia-subtrack:settings` (right-click bar pill or click the `⚙` icon in the panel header)
 
 Verify manifest & Luau health anytime with:
 

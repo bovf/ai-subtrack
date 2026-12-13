@@ -66,6 +66,35 @@ func TestOpenAICostsPollerPaginationAndAuth(t *testing.T) {
 	}
 }
 
+func TestOpenAIUsagePoller(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/organization/usage/completions" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"data": [
+				{"results": [{"num_model_requests": 42, "input_tokens": 120000, "output_tokens": 35000}]},
+				{"results": [{"num_model_requests": 8, "input_tokens": 10000, "output_tokens": 5000}]}
+			],
+			"has_more": false
+		}`))
+	}))
+	defer srv.Close()
+
+	client := providers.NewOpenAIClient("sk-admin-test", srv.URL)
+	start := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+
+	res, err := client.FetchCycleUsage(context.Background(), start, end)
+	if err != nil {
+		t.Fatalf("FetchCycleUsage failed: %v", err)
+	}
+	if !res.Configured || res.Requests != 50 || res.InputTokens != 130000 || res.OutputTokens != 40000 {
+		t.Fatalf("unexpected usage stats: %+v", res)
+	}
+}
+
 func TestGCPBigQueryRESTAndSyncOnce(t *testing.T) {
 	oaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{

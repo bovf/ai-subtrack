@@ -11,25 +11,35 @@ import (
 )
 
 const (
-	DefaultOpenAIBaseURL       = "https://api.openai.com"
-	DefaultOpenAICycleStartDay = 1
-	DefaultGCPBillingMode      = "manual"
-	DefaultTerminalCmd         = "foot -e subtrack -w"
+	DefaultOpenAIBaseURL        = "https://api.openai.com"
+	DefaultOpenAICycleStartDay  = 1
+	DefaultOpenAIMonthlyGrant   = 100.00
+	DefaultGCPBillingMode       = "manual"
+	DefaultGCPMonthlyGrant      = 40.00
+	DefaultColabMonthlyGrant    = 2000.0
+	DefaultGoogleAIMonthlyGrant = 25000.0
+	DefaultTerminalCmd          = "foot -e subtrack -w"
 )
 
 // Config holds runtime configuration loaded from ~/.config/subtrack/config.toml
 // with environment variable overrides.
 type Config struct {
-	OpenAIAdminKey      string
-	OpenAICycleStartDay int
-	OpenAIBaseURL       string
+	OpenAIAdminKey        string
+	OpenAICycleStartDay   int
+	OpenAIMonthlyGrantUSD float64
+	OpenAIBaseURL         string
 
-	GCPBillingMode   string
-	GCPBQTable       string
-	GCPCycleStartDay int
+	GCPBillingMode     string
+	GCPBQTable         string
+	GCPCycleStartDay   int
+	GCPMonthlyGrantUSD float64
 
-	ColabCycleStartDay int
-	ColabGPURates      map[string]float64
+	ColabCycleStartDay   int
+	ColabMonthlyGrantCCU float64
+	ColabGPURates        map[string]float64
+
+	GoogleAICycleStartDay    int
+	GoogleAIMonthlyGrantCred float64
 
 	TerminalCmd string
 }
@@ -47,13 +57,18 @@ func DefaultGPURates() map[string]float64 {
 // Default returns a Config populated with sensible defaults.
 func Default() Config {
 	return Config{
-		OpenAICycleStartDay: DefaultOpenAICycleStartDay,
-		OpenAIBaseURL:       DefaultOpenAIBaseURL,
-		GCPBillingMode:      DefaultGCPBillingMode,
-		GCPCycleStartDay:    1,
-		ColabCycleStartDay:  1,
-		ColabGPURates:       DefaultGPURates(),
-		TerminalCmd:         DefaultTerminalCmd,
+		OpenAICycleStartDay:      DefaultOpenAICycleStartDay,
+		OpenAIMonthlyGrantUSD:    DefaultOpenAIMonthlyGrant,
+		OpenAIBaseURL:            DefaultOpenAIBaseURL,
+		GCPBillingMode:           DefaultGCPBillingMode,
+		GCPCycleStartDay:         1,
+		GCPMonthlyGrantUSD:       DefaultGCPMonthlyGrant,
+		ColabCycleStartDay:       1,
+		ColabMonthlyGrantCCU:     DefaultColabMonthlyGrant,
+		ColabGPURates:            DefaultGPURates(),
+		GoogleAICycleStartDay:    1,
+		GoogleAIMonthlyGrantCred: DefaultGoogleAIMonthlyGrant,
+		TerminalCmd:              DefaultTerminalCmd,
 	}
 }
 
@@ -166,6 +181,22 @@ func (c *Config) Validate() error {
 	if c.ColabCycleStartDay < 1 || c.ColabCycleStartDay > 28 {
 		return fmt.Errorf("colab_cycle_start_day must be between 1 and 28 (got %d)", c.ColabCycleStartDay)
 	}
+	if c.GoogleAICycleStartDay < 1 || c.GoogleAICycleStartDay > 28 {
+		return fmt.Errorf("google_ai_cycle_start_day must be between 1 and 28 (got %d)", c.GoogleAICycleStartDay)
+	}
+	if c.OpenAIMonthlyGrantUSD <= 0 {
+		return fmt.Errorf("openai_monthly_grant_usd must be positive (got %v)", c.OpenAIMonthlyGrantUSD)
+	}
+	if c.GCPMonthlyGrantUSD <= 0 {
+		return fmt.Errorf("gcp_monthly_grant_usd must be positive (got %v)", c.GCPMonthlyGrantUSD)
+	}
+	if c.ColabMonthlyGrantCCU <= 0 {
+		return fmt.Errorf("colab_monthly_grant_ccu must be positive (got %v)", c.ColabMonthlyGrantCCU)
+	}
+	if c.GoogleAIMonthlyGrantCred <= 0 {
+		return fmt.Errorf("google_ai_monthly_credits must be positive (got %v)", c.GoogleAIMonthlyGrantCred)
+	}
+
 	mode := strings.ToLower(strings.TrimSpace(c.GCPBillingMode))
 	if mode == "" {
 		mode = DefaultGCPBillingMode
@@ -199,13 +230,21 @@ func DefaultTOML() string {
 
 openai_admin_key = ""
 openai_cycle_start_day = 1
+openai_monthly_grant_usd = 100
 
 # GCP billing mode: "manual" or "bigquery"
 gcp_billing_mode = "manual"
 gcp_bq_table = ""
 gcp_cycle_start_day = 1
+gcp_monthly_grant_usd = 40
 
+# Google Colab CCUs (90-day FIFO rollover)
 colab_cycle_start_day = 1
+colab_monthly_grant_ccu = 2000
+
+# Google AI Ultra AI Credits for Flow / Whisk / Veo (monthly reset + non-expiring top-up)
+google_ai_cycle_start_day = 1
+google_ai_monthly_credits = 25000
 
 # Command used by Noctalia Shell to launch the watch TUI
 terminal_cmd = "foot -e subtrack -w"
@@ -284,6 +323,12 @@ func ParseTOML(content string, cfg *Config) error {
 				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
 			}
 			cfg.OpenAICycleStartDay = n
+		case "openai_monthly_grant_usd", "openai.monthly_grant_usd":
+			f, err := strconv.ParseFloat(rawVal, 64)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.OpenAIMonthlyGrantUSD = f
 		case "gcp_billing_mode", "gcp.billing_mode":
 			s, err := parseTOMLString(rawVal)
 			if err != nil {
@@ -302,12 +347,36 @@ func ParseTOML(content string, cfg *Config) error {
 				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
 			}
 			cfg.GCPCycleStartDay = n
+		case "gcp_monthly_grant_usd", "gcp.monthly_grant_usd":
+			f, err := strconv.ParseFloat(rawVal, 64)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.GCPMonthlyGrantUSD = f
 		case "colab_cycle_start_day", "colab.cycle_start_day":
 			n, err := strconv.Atoi(rawVal)
 			if err != nil {
 				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
 			}
 			cfg.ColabCycleStartDay = n
+		case "colab_monthly_grant_ccu", "colab.monthly_grant_ccu":
+			f, err := strconv.ParseFloat(rawVal, 64)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.ColabMonthlyGrantCCU = f
+		case "google_ai_cycle_start_day", "google_ai.cycle_start_day":
+			n, err := strconv.Atoi(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.GoogleAICycleStartDay = n
+		case "google_ai_monthly_credits", "google_ai.monthly_credits":
+			f, err := strconv.ParseFloat(rawVal, 64)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.GoogleAIMonthlyGrantCred = f
 		case "terminal_cmd":
 			s, err := parseTOMLString(rawVal)
 			if err != nil {

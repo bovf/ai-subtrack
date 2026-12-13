@@ -1,10 +1,12 @@
 --!nonstrict
 -- AI SubTrack Popout Panel (Noctalia Shell Plugin API v3)
--- 340px declarative dark-surface panel displaying OpenAI Pro burn-pace card,
--- Google AI Ultra stacked micro-bars, conditional claim drawer, and footer actions.
+-- 350px declarative dark-surface panel displaying OpenAI Pro burn-pace + cycle usage,
+-- Google AI Ultra stacked micro-bars (GCP Credits, Colab CCUs, AI Credits),
+-- conditional claim drawer / FIFO status card, and quick Log / TUI / Refresh actions.
 
 local STATE_PATH = "~/.local/state/subtrack/state.json"
 local CONFIG_PATH = "~/.config/subtrack/config.toml"
+local LOG_PANEL_ID = "local/noctalia-subtrack:log"
 local SETTINGS_PANEL_ID = "local/noctalia-subtrack:settings"
 local POLL_MS = 10000
 local STALE_AFTER_SEC = 45 * 60
@@ -14,6 +16,7 @@ local CARD_BG = "#1E1E24"
 local BORDER = "#2E2E34"
 local EMERALD = "#30D158"
 local BLUE = "#0A84FF"
+local VIOLET = "#BF5AF2"
 local AMBER = "#FF9F0A"
 local AMBER_BG = "#2B2214"
 local TEXT_PRIMARY = "#F2F2F7"
@@ -158,6 +161,16 @@ local function formatCommaInt(n: number): string
   return out
 end
 
+local function formatCompactNum(n: number): string
+  if n >= 1000000 then
+    return string.format("%.1fM", n / 1000000)
+  end
+  if n >= 1000 then
+    return string.format("%.1fk", n / 1000)
+  end
+  return tostring(math.floor(n + 0.5))
+end
+
 local function readTerminalCmd(): string?
   local content = noctalia.readFile(CONFIG_PATH)
   if type(content) ~= "string" then
@@ -265,14 +278,14 @@ local function renderHeader(syncText: string, stale: boolean)
       fontWeight = "bold",
       color = TEXT_MUTED,
     }),
-    ui.row({ gap = 6, align = "center" }, {
+    ui.row({ gap = 5, align = "center" }, {
       ui.row({
         fill = "#25252D",
         border = BORDER,
         borderWidth = 1,
         radius = 6,
         height = 26,
-        paddingH = 8,
+        paddingH = 7,
         gap = 5,
         align = "center",
       }, {
@@ -284,7 +297,7 @@ local function renderHeader(syncText: string, stale: boolean)
         glyphSize = 13,
         variant = "outline",
         contentAlign = "center",
-        width = 28,
+        width = 26,
         height = 26,
         enabled = not isSyncing,
         tooltip = "Run subtrack sync",
@@ -295,7 +308,7 @@ local function renderHeader(syncText: string, stale: boolean)
         glyphSize = 13,
         variant = "outline",
         contentAlign = "center",
-        width = 28,
+        width = 26,
         height = 26,
         tooltip = "Open SubTrack settings",
         onClick = "onOpenSettingsClicked",
@@ -307,29 +320,30 @@ end
 local function renderOpenAICard(oai: any)
   local remaining = safeNum(oai.remaining, 0)
   local total = math.max(0.01, safeNum(oai.total, 100))
+  local prepaid = safeNum(oai.prepaid_balance_usd, 0)
   local usedPct = clamp(safeNum(oai.used_pct, 0), 0, 100)
   local paceTarget = safeNum(oai.pace_target_usd, 0)
   local dailyTarget = safeNum(oai.daily_target_usd, 0)
   local daysLeft = math.max(0, math.floor(safeNum(oai.days_left, 0)))
   local status = safeStr(oai.status, "OK")
+  local usage = safeTable(oai.usage)
+  local reqs = safeNum(usage and usage.requests, 0)
+  local inTok = safeNum(usage and usage.input_tokens, 0)
+  local outTok = safeNum(usage and usage.output_tokens, 0)
 
   local warnBadge = (status == "UNDER_BURNING" or status == "CLAIM_PENDING" or daysLeft <= 7)
   local badgeColor = warnBadge and AMBER or TEXT_MUTED
   local badgeBg = warnBadge and AMBER_BG or "#25252D"
   local badgeBorder = warnBadge and AMBER or BORDER
 
-  return ui.column({
-    fill = CARD_BG,
-    border = BORDER,
-    borderWidth = 1,
-    radius = 8,
-    padding = 12,
-    gap = 8,
-    align = "stretch",
-  }, {
+  local leftText = prepaid > 0
+    and string.format("$%.2f left (+$%.2f prepaid)", remaining, prepaid)
+    or string.format("$%.2f left", remaining)
+
+  local cardChildren: { any } = {
     ui.row({ justify = "space_between", align = "center", gap = 6 }, {
       ui.label({
-        text = "OpenAI Pro ($100/mo)",
+        text = string.format("OpenAI Pro ($%.0f/mo)", total),
         fontSize = 13,
         fontWeight = "semibold",
         color = TEXT_PRIMARY,
@@ -354,7 +368,7 @@ local function renderOpenAICard(oai: any)
     buildPaceProgressBar(usedPct / 100, paceTarget / total),
     ui.row({ justify = "space_between", align = "center" }, {
       ui.label({
-        text = string.format("$%.2f left", remaining),
+        text = leftText,
         fontSize = 12,
         fontWeight = "semibold",
         color = TEXT_PRIMARY,
@@ -366,14 +380,38 @@ local function renderOpenAICard(oai: any)
         color = status == "UNDER_BURNING" and AMBER or TEXT_MUTED,
       }),
     }),
-  })
+  }
+
+  if reqs > 0 then
+    table.insert(cardChildren, ui.label({
+      text = string.format("Cycle API: %s reqs · %s in / %s out tok",
+        formatCommaInt(reqs), formatCompactNum(inTok), formatCompactNum(outTok)),
+      fontSize = 10,
+      color = TEXT_MUTED,
+    }))
+  end
+
+  return ui.column({
+    fill = CARD_BG,
+    border = BORDER,
+    borderWidth = 1,
+    radius = 8,
+    padding = 11,
+    gap = 7,
+    align = "stretch",
+  }, cardChildren)
 end
 
-local function renderGoogleUltraCard(gcp: any, colab: any)
+local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any)
   local gcpRem = safeNum(gcp.remaining, 0)
   local gcpTotal = math.max(0.01, safeNum(gcp.total, 40))
   local gcpRemPct = clamp((gcpRem / gcpTotal) * 100, 0, 100)
   local gcpExp = formatMonthYear(gcp.next_expiry_at)
+  local gcpBuckets = safeTable(gcp.buckets)
+  local gcpBatchCount = gcpBuckets and #gcpBuckets or 0
+  local gcpSub = gcpBatchCount > 1
+    and string.format("%s next exp · %d FIFO batches", gcpExp, gcpBatchCount)
+    or (gcpExp .. " expiration")
 
   local ccuRem = safeNum(colab.remaining, 0)
   local ccuTotal = math.max(1, safeNum(colab.total, 2000))
@@ -386,15 +424,7 @@ local function renderGoogleUltraCard(gcp: any, colab: any)
     and string.format("(+%s banked) · %s exp", formatCommaInt(ccuBank), ccuExp)
     or string.format("%s expiration · %d CCU/day", ccuExp, ccuDaily)
 
-  return ui.column({
-    fill = CARD_BG,
-    border = BORDER,
-    borderWidth = 1,
-    radius = 8,
-    padding = 12,
-    gap = 10,
-    align = "stretch",
-  }, {
+  local cardChildren: { any } = {
     ui.label({
       text = "Google AI Ultra ($99.99/mo)",
       fontSize = 13,
@@ -403,11 +433,11 @@ local function renderGoogleUltraCard(gcp: any, colab: any)
     }),
 
     -- Micro-bar 1: GCP Credits
-    ui.column({ gap = 4, align = "stretch" }, {
+    ui.column({ gap = 3, align = "stretch" }, {
       ui.row({ justify = "space_between", align = "center" }, {
         ui.label({ text = "GCP Credits", fontSize = 12, fontWeight = "medium", color = TEXT_PRIMARY }),
         ui.label({
-          text = string.format("$%.2f / $%.2f (%.1f%%)", gcpRem, gcpTotal, gcpRemPct),
+          text = string.format("$%.2f / $%.2f (%.0f%%)", gcpRem, gcpTotal, gcpRemPct),
           fontSize = 11,
           fontWeight = "medium",
           color = BLUE,
@@ -421,7 +451,7 @@ local function renderGoogleUltraCard(gcp: any, colab: any)
         radius = 3,
       }),
       ui.label({
-        text = gcpExp .. " expiration",
+        text = gcpSub,
         fontSize = 10,
         color = TEXT_MUTED,
       }),
@@ -430,7 +460,7 @@ local function renderGoogleUltraCard(gcp: any, colab: any)
     ui.separator({ color = BORDER, thickness = 1 }),
 
     -- Micro-bar 2: Colab CCUs
-    ui.column({ gap = 4, align = "stretch" }, {
+    ui.column({ gap = 3, align = "stretch" }, {
       ui.row({ justify = "space_between", align = "center" }, {
         ui.label({ text = "Colab CCUs", fontSize = 12, fontWeight = "medium", color = TEXT_PRIMARY }),
         ui.label({
@@ -453,7 +483,54 @@ local function renderGoogleUltraCard(gcp: any, colab: any)
         color = TEXT_MUTED,
       }),
     }),
-  })
+  }
+
+  -- Micro-bar 3: Google AI Credits (Flow / Whisk / Veo)
+  local aiTotal = safeNum(aiCreds and aiCreds.total, 0)
+  if aiTotal > 0 then
+    local aiRem = safeNum(aiCreds.remaining, 0)
+    local aiTopUp = safeNum(aiCreds.topup_credits, 0)
+    local aiDays = math.max(0, math.floor(safeNum(aiCreds.days_left, 0)))
+    local aiDaily = math.floor(safeNum(aiCreds.daily_target_credits, 0))
+    local aiSub = aiTopUp > 0
+      and string.format("Resets %dd · HARD (+%s top-up)", aiDays, formatCommaInt(aiTopUp))
+      or string.format("Resets %dd · HARD · %s/day", aiDays, formatCommaInt(aiDaily))
+
+    table.insert(cardChildren, ui.separator({ color = BORDER, thickness = 1 }))
+    table.insert(cardChildren, ui.column({ gap = 3, align = "stretch" }, {
+      ui.row({ justify = "space_between", align = "center" }, {
+        ui.label({ text = "AI Credits (Flow/Veo)", fontSize = 12, fontWeight = "medium", color = TEXT_PRIMARY }),
+        ui.label({
+          text = string.format("%s / %s", formatCommaInt(aiRem), formatCommaInt(aiTotal)),
+          fontSize = 11,
+          fontWeight = "medium",
+          color = VIOLET,
+        }),
+      }),
+      ui.progress({
+        progress = clamp(aiRem / aiTotal, 0, 1),
+        fill = VIOLET,
+        track = BORDER,
+        height = 6,
+        radius = 3,
+      }),
+      ui.label({
+        text = aiSub,
+        fontSize = 10,
+        color = TEXT_MUTED,
+      }),
+    }))
+  end
+
+  return ui.column({
+    fill = CARD_BG,
+    border = BORDER,
+    borderWidth = 1,
+    radius = 8,
+    padding = 11,
+    gap = 7,
+    align = "stretch",
+  }, cardChildren)
 end
 
 local function renderClaimDrawer(alert: any)
@@ -467,7 +544,7 @@ local function renderClaimDrawer(alert: any)
     borderWidth = 1,
     radius = 8,
     padding = 10,
-    gap = 8,
+    gap = 7,
     align = "stretch",
   }, {
     ui.row({ gap = 6, align = "center" }, {
@@ -488,7 +565,7 @@ local function renderClaimDrawer(alert: any)
         glyphSize = 12,
         variant = "primary",
         contentAlign = "center",
-        height = 30,
+        height = 28,
         fontSize = 11,
         enabled = not isClaiming,
         flexGrow = 1,
@@ -500,7 +577,7 @@ local function renderClaimDrawer(alert: any)
         glyphSize = 12,
         variant = "outline",
         contentAlign = "center",
-        height = 30,
+        height = 28,
         fontSize = 11,
         onClick = "onOpenBillingClicked",
       }),
@@ -533,9 +610,9 @@ local function renderStatusCard(oai: any, colab: any)
         table.insert(parts, string.format("%s CCU (%s)", formatCommaInt(rem), exp))
       end
     end
-    fifoText = "FIFO: " .. table.concat(parts, " → ")
+    fifoText = "Colab FIFO: " .. table.concat(parts, " → ")
   else
-    fifoText = string.format("FIFO: %s CCU (%s)", formatCommaInt(safeNum(colab.remaining, 0)), formatMonthYear(colab.next_expiry_at))
+    fifoText = string.format("Colab FIFO: %s CCU (%s)", formatCommaInt(safeNum(colab.remaining, 0)), formatMonthYear(colab.next_expiry_at))
   end
 
   return ui.column({
@@ -543,8 +620,8 @@ local function renderStatusCard(oai: any, colab: any)
     border = BORDER,
     borderWidth = 1,
     radius = 8,
-    padding = 10,
-    gap = 4,
+    padding = 9,
+    gap = 3,
     align = "stretch",
   }, {
     ui.row({ gap = 6, align = "center" }, {
@@ -566,28 +643,42 @@ local function renderStatusCard(oai: any, colab: any)
 end
 
 local function renderFooter()
-  return ui.row({ gap = 8, justify = "space_between", align = "center" }, {
+  return ui.row({ gap = 6, justify = "space_between", align = "center" }, {
     ui.button({
-      text = "Open TUI",
+      text = "Log / Bal",
+      glyph = "plus",
+      glyphSize = 13,
+      fontSize = 11,
+      height = 30,
+      variant = "primary",
+      contentAlign = "center",
+      flexGrow = 1,
+      tooltip = "Log usage or set accumulated credit balances",
+      onClick = "onOpenLogClicked",
+    }),
+    ui.button({
+      text = "TUI",
       glyph = "terminal-2",
       glyphSize = 13,
-      fontSize = 12,
-      height = 32,
+      fontSize = 11,
+      height = 30,
       variant = "secondary",
       contentAlign = "center",
       flexGrow = 1,
+      tooltip = "Open watch TUI in terminal",
       onClick = "onOpenTuiClicked",
     }),
     ui.button({
-      text = isSyncing and "Syncing…" or "Refresh",
+      text = isSyncing and "Sync…" or "Sync",
       glyph = "refresh",
       glyphSize = 13,
-      fontSize = 12,
-      height = 32,
+      fontSize = 11,
+      height = 30,
       variant = "outline",
       contentAlign = "center",
       enabled = not isSyncing,
       flexGrow = 1,
+      tooltip = "Run subtrack sync",
       onClick = "onRefreshClicked",
     }),
   })
@@ -635,10 +726,11 @@ local function render()
   local oai = safeTable(pools.openai_api) or {}
   local gcp = safeTable(pools.gcp_credits) or {}
   local colab = safeTable(pools.colab_ccu) or {}
+  local aiCreds = safeTable(pools.google_ai_credits)
 
   table.insert(rootChildren, renderHeader(syncText, stale))
   table.insert(rootChildren, renderOpenAICard(oai))
-  table.insert(rootChildren, renderGoogleUltraCard(gcp, colab))
+  table.insert(rootChildren, renderGoogleUltraCard(gcp, colab, aiCreds))
 
   local alert = firstAlert()
   if alert then
@@ -713,7 +805,6 @@ end
 function onOpenBillingClicked()
   local alert = firstAlert()
   local url = safeStr(alert and alert.action_url, "https://platform.openai.com/settings/organization/billing/overview")
-  -- Only allow http(s) URLs with safe characters before passing to xdg-open.
   if not string.match(url, "^https?://[%w%-%._~:/%?#%[%]@!$&'%(%)%*%+,;=%%]+$") then
     noctalia.notify("AI SubTrack", "Refused invalid billing URL.")
     return
@@ -730,6 +821,11 @@ function onOpenTuiClicked()
     noctalia.runInTerminal("subtrack -w")
   end
   panel.close()
+end
+
+function onOpenLogClicked()
+  panel.close()
+  noctalia.togglePanel(LOG_PANEL_ID)
 end
 
 function onOpenSettingsClicked()

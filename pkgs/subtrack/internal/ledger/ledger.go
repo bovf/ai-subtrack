@@ -9,19 +9,21 @@ import (
 )
 
 const (
-	SchemaVersion = 1
+	SchemaVersion = 2
 
-	OpenAIMonthlyGrantUSD = 100.00
-	GCPMonthlyGrantUSD    = 40.00
-	ColabMonthlyGrantCCU  = 2000.0
+	OpenAIMonthlyGrantUSD       = 100.00
+	GCPMonthlyGrantUSD          = 40.00
+	ColabMonthlyGrantCCU        = 2000.0
+	GoogleAIMonthlyGrantCredits = 25000.0
 
 	OpenAIClaimGraceDays = 7
 	GCPRolloverMonths    = 12
 	ColabRolloverDays    = 90
 
-	OpenAIBillingURL = "https://platform.openai.com/settings/organization/billing/overview"
-	GCPBillingURL    = "https://console.cloud.google.com/billing"
-	ColabBillingURL  = "https://colab.research.google.com/"
+	OpenAIBillingURL   = "https://platform.openai.com/settings/organization/billing/overview"
+	GCPBillingURL      = "https://console.cloud.google.com/billing"
+	ColabBillingURL    = "https://colab.research.google.com/"
+	GoogleAICreditsURL = "https://one.google.com/ai"
 
 	StatusOK           = "OK"
 	StatusUnderBurning = "UNDER_BURNING"
@@ -39,19 +41,28 @@ type Bucket struct {
 	Remaining float64   `json:"remaining"`
 }
 
-// OpenAILedger tracks the ChatGPT Pro $100/mo API credit pool (hard cycle reset, no rollover).
-type OpenAILedger struct {
-	SubscriptionStartedAt time.Time  `json:"subscription_started_at"`
-	CycleStartDay         int        `json:"cycle_start_day"`
-	CurrentCycleStart     time.Time  `json:"current_cycle_start"`
-	CurrentCycleResetAt   time.Time  `json:"current_cycle_reset_at"`
-	MonthlyGrantUSD       float64    `json:"monthly_grant_usd"`
-	SpentUSD              float64    `json:"spent_usd"`
-	Claimed               bool       `json:"claimed"`
-	ClaimedAt             *time.Time `json:"claimed_at,omitempty"`
+// OpenAIUsageStats tracks cycle token and request counts polled from /v1/organization/usage/completions.
+type OpenAIUsageStats struct {
+	Requests     int64 `json:"requests"`
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
 }
 
-// GCPLedger tracks the Google AI Ultra $40/mo Cloud credits (12-month FIFO rollover).
+// OpenAILedger tracks the ChatGPT Pro monthly API credit pool (hard cycle reset, no rollover).
+type OpenAILedger struct {
+	SubscriptionStartedAt time.Time        `json:"subscription_started_at"`
+	CycleStartDay         int              `json:"cycle_start_day"`
+	CurrentCycleStart     time.Time        `json:"current_cycle_start"`
+	CurrentCycleResetAt   time.Time        `json:"current_cycle_reset_at"`
+	MonthlyGrantUSD       float64          `json:"monthly_grant_usd"`
+	PrepaidBalanceUSD     float64          `json:"prepaid_balance_usd,omitempty"`
+	SpentUSD              float64          `json:"spent_usd"`
+	CycleUsage            OpenAIUsageStats `json:"cycle_usage,omitempty"`
+	Claimed               bool             `json:"claimed"`
+	ClaimedAt             *time.Time       `json:"claimed_at,omitempty"`
+}
+
+// GCPLedger tracks the Google AI Ultra monthly Cloud credits (12-month FIFO rollover).
 type GCPLedger struct {
 	CycleStartDay   int        `json:"cycle_start_day"`
 	MonthlyGrantUSD float64    `json:"monthly_grant_usd"`
@@ -71,12 +82,24 @@ type ColabLedger struct {
 	Buckets         []Bucket  `json:"buckets"`
 }
 
+// GoogleAICreditsLedger tracks Google AI Ultra monthly AI Credits (Flow/Whisk/Veo:
+// hard monthly reset on plan credits + non-expiring purchased/accumulated top-up credits).
+type GoogleAICreditsLedger struct {
+	CycleStartDay       int       `json:"cycle_start_day"`
+	CurrentCycleStart   time.Time `json:"current_cycle_start"`
+	CurrentCycleResetAt time.Time `json:"current_cycle_reset_at"`
+	MonthlyGrantCredits float64   `json:"monthly_grant_credits"`
+	SpentMonthlyCredits float64   `json:"spent_monthly_credits"`
+	TopUpCredits        float64   `json:"topup_credits"`
+}
+
 // Ledger is the durable backing model persisted to ~/.local/state/subtrack/ledger.json.
 type Ledger struct {
-	Version int          `json:"version"`
-	OpenAI  OpenAILedger `json:"openai_api"`
-	GCP     GCPLedger    `json:"gcp_credits"`
-	Colab   ColabLedger  `json:"colab_ccu"`
+	Version         int                   `json:"version"`
+	OpenAI          OpenAILedger          `json:"openai_api"`
+	GCP             GCPLedger             `json:"gcp_credits"`
+	Colab           ColabLedger           `json:"colab_ccu"`
+	GoogleAICredits GoogleAICreditsLedger `json:"google_ai_credits"`
 }
 
 // StateSnapshot is the shared contract written atomically to ~/.local/state/subtrack/state.json.
@@ -97,9 +120,10 @@ type Alert struct {
 
 // Pools groups all tracked AI subscription pools.
 type Pools struct {
-	OpenAIAPI  OpenAIPool `json:"openai_api"`
-	GCPCredits GCPPool    `json:"gcp_credits"`
-	ColabCCU   ColabPool  `json:"colab_ccu"`
+	OpenAIAPI       OpenAIPool          `json:"openai_api"`
+	GCPCredits      GCPPool             `json:"gcp_credits"`
+	ColabCCU        ColabPool           `json:"colab_ccu"`
+	GoogleAICredits GoogleAICreditsPool `json:"google_ai_credits"`
 }
 
 // BucketSummary exposes active FIFO batches in state.json for CLI/UI inspection.
@@ -110,23 +134,25 @@ type BucketSummary struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// OpenAIPool is the state.json representation of ChatGPT Pro's $100/mo API credit pool.
+// OpenAIPool is the state.json representation of ChatGPT Pro's monthly API credit pool.
 type OpenAIPool struct {
-	Label          string    `json:"label"`
-	Remaining      float64   `json:"remaining"`
-	Total          float64   `json:"total"`
-	UsedPct        float64   `json:"used_pct"`
-	PaceTargetUSD  float64   `json:"pace_target_usd"`
-	DailyTargetUSD float64   `json:"daily_target_usd"`
-	Unit           string    `json:"unit"`
-	ResetAt        time.Time `json:"reset_at"`
-	DaysLeft       int       `json:"days_left"`
-	Rollover       bool      `json:"rollover"`
-	Claimed        bool      `json:"claimed"`
-	Status         string    `json:"status"`
+	Label             string           `json:"label"`
+	Remaining         float64          `json:"remaining"`
+	Total             float64          `json:"total"`
+	PrepaidBalanceUSD float64          `json:"prepaid_balance_usd,omitempty"`
+	UsedPct           float64          `json:"used_pct"`
+	PaceTargetUSD     float64          `json:"pace_target_usd"`
+	DailyTargetUSD    float64          `json:"daily_target_usd"`
+	Unit              string           `json:"unit"`
+	ResetAt           time.Time        `json:"reset_at"`
+	DaysLeft          int              `json:"days_left"`
+	Rollover          bool             `json:"rollover"`
+	Claimed           bool             `json:"claimed"`
+	Status            string           `json:"status"`
+	Usage             OpenAIUsageStats `json:"usage,omitempty"`
 }
 
-// GCPPool is the state.json representation of Google AI Ultra's $40/mo GCP credit pool.
+// GCPPool is the state.json representation of Google AI Ultra's monthly GCP credit pool.
 type GCPPool struct {
 	Label        string          `json:"label"`
 	Remaining    float64         `json:"remaining"`
@@ -156,6 +182,24 @@ type ColabPool struct {
 	Buckets        []BucketSummary `json:"buckets,omitempty"`
 }
 
+// GoogleAICreditsPool is the state.json representation of Google AI Ultra's monthly AI Credits
+// (Flow / Whisk / Veo) plus any non-expiring top-up/accumulated AI Credits.
+type GoogleAICreditsPool struct {
+	Label              string    `json:"label"`
+	Remaining          int       `json:"remaining"`
+	Total              int       `json:"total"`
+	TopUpCredits       int       `json:"topup_credits"`
+	UsedPct            float64   `json:"used_pct"`
+	PaceTargetCredits  int       `json:"pace_target_credits"`
+	DailyTargetCredits int       `json:"daily_target_credits"`
+	Unit               string    `json:"unit"`
+	ResetAt            time.Time `json:"reset_at"`
+	DaysLeft           int       `json:"days_left"`
+	Rollover           bool      `json:"rollover"`
+	Claimed            bool      `json:"claimed"`
+	Status             string    `json:"status"`
+}
+
 // NewDefault creates an initialized ledger anchored at now using the given cycle start days.
 func NewDefault(now time.Time, openaiStartDay, gcpStartDay, colabStartDay int) *Ledger {
 	nowUTC := now.UTC()
@@ -166,8 +210,9 @@ func NewDefault(now time.Time, openaiStartDay, gcpStartDay, colabStartDay int) *
 	oaiStart, oaiReset := CycleBounds(nowUTC, openaiStartDay)
 	gcpStart, _ := CycleBounds(nowUTC, gcpStartDay)
 	colabStart, _ := CycleBounds(nowUTC, colabStartDay)
+	aiStart, aiReset := CycleBounds(nowUTC, gcpStartDay)
 
-	l := &Ledger{
+	return &Ledger{
 		Version: SchemaVersion,
 		OpenAI: OpenAILedger{
 			SubscriptionStartedAt: nowUTC,
@@ -207,8 +252,15 @@ func NewDefault(now time.Time, openaiStartDay, gcpStartDay, colabStartDay int) *
 				},
 			},
 		},
+		GoogleAICredits: GoogleAICreditsLedger{
+			CycleStartDay:       gcpStartDay,
+			CurrentCycleStart:   aiStart,
+			CurrentCycleResetAt: aiReset,
+			MonthlyGrantCredits: GoogleAIMonthlyGrantCredits,
+			SpentMonthlyCredits: 0,
+			TopUpCredits:        0,
+		},
 	}
-	return l
 }
 
 // CycleBounds returns [start, resetAt) in UTC for the monthly cycle containing now,
@@ -229,6 +281,7 @@ func CycleBounds(now time.Time, startDay int) (time.Time, time.Time) {
 // newly due monthly rollover grants up to now.
 func (l *Ledger) AdvanceCycles(now time.Time) {
 	nowUTC := now.UTC()
+	l.Version = SchemaVersion
 
 	// 1. OpenAI: hard reset at cycle end (rollover = false). Claim persists once claimed.
 	l.OpenAI.CycleStartDay = clampDay(l.OpenAI.CycleStartDay)
@@ -238,14 +291,14 @@ func (l *Ledger) AdvanceCycles(now time.Time) {
 	oaiStart, oaiReset := CycleBounds(nowUTC, l.OpenAI.CycleStartDay)
 	if l.OpenAI.CurrentCycleResetAt.IsZero() || !nowUTC.Before(l.OpenAI.CurrentCycleResetAt) || !oaiStart.Equal(l.OpenAI.CurrentCycleStart) {
 		if !l.OpenAI.CurrentCycleResetAt.IsZero() && !nowUTC.Before(l.OpenAI.CurrentCycleResetAt) {
-			// Hard reset forfeits unused balance and resets spend for the fresh cycle.
 			l.OpenAI.SpentUSD = 0
+			l.OpenAI.CycleUsage = OpenAIUsageStats{}
 		}
 		l.OpenAI.CurrentCycleStart = oaiStart
 		l.OpenAI.CurrentCycleResetAt = oaiReset
 	}
 
-	// 2. GCP: 12-month expiration FIFO rollover ($40/mo).
+	// 2. GCP: 12-month expiration FIFO rollover.
 	l.GCP.CycleStartDay = clampDay(l.GCP.CycleStartDay)
 	if l.GCP.MonthlyGrantUSD <= 0 {
 		l.GCP.MonthlyGrantUSD = GCPMonthlyGrantUSD
@@ -254,7 +307,6 @@ func (l *Ledger) AdvanceCycles(now time.Time) {
 	if l.GCP.LastGrantedAt.IsZero() {
 		l.GCP.LastGrantedAt = gcpCurStart.AddDate(0, -1, 0)
 	}
-	// Issue any monthly grants missed since LastGrantedAt (cap lookback to 12 months).
 	minGCPGrant := gcpCurStart.AddDate(0, -GCPRolloverMonths, 0)
 	nextGCP := l.GCP.LastGrantedAt.UTC().AddDate(0, 1, 0)
 	if nextGCP.Before(minGCPGrant) {
@@ -276,7 +328,7 @@ func (l *Ledger) AdvanceCycles(now time.Time) {
 	}
 	l.GCP.Buckets = pruneAndSortBuckets(l.GCP.Buckets, nowUTC)
 
-	// 3. Colab: 90-day FIFO rollover (2,000 CCU/mo).
+	// 3. Colab: 90-day FIFO rollover.
 	l.Colab.CycleStartDay = clampDay(l.Colab.CycleStartDay)
 	if l.Colab.MonthlyGrantCCU <= 0 {
 		l.Colab.MonthlyGrantCCU = ColabMonthlyGrantCCU
@@ -305,6 +357,21 @@ func (l *Ledger) AdvanceCycles(now time.Time) {
 		nextColab = nextColab.AddDate(0, 1, 0)
 	}
 	l.Colab.Buckets = pruneAndSortBuckets(l.Colab.Buckets, nowUTC)
+
+	// 4. Google AI Credits (Flow / Whisk / Veo): hard monthly reset on plan credits,
+	// while TopUpCredits persist across billing cycles.
+	l.GoogleAICredits.CycleStartDay = clampDay(l.GoogleAICredits.CycleStartDay)
+	if l.GoogleAICredits.MonthlyGrantCredits <= 0 {
+		l.GoogleAICredits.MonthlyGrantCredits = GoogleAIMonthlyGrantCredits
+	}
+	aiStart, aiReset := CycleBounds(nowUTC, l.GoogleAICredits.CycleStartDay)
+	if l.GoogleAICredits.CurrentCycleResetAt.IsZero() || !nowUTC.Before(l.GoogleAICredits.CurrentCycleResetAt) || !aiStart.Equal(l.GoogleAICredits.CurrentCycleStart) {
+		if !l.GoogleAICredits.CurrentCycleResetAt.IsZero() && !nowUTC.Before(l.GoogleAICredits.CurrentCycleResetAt) {
+			l.GoogleAICredits.SpentMonthlyCredits = 0
+		}
+		l.GoogleAICredits.CurrentCycleStart = aiStart
+		l.GoogleAICredits.CurrentCycleResetAt = aiReset
+	}
 }
 
 // ApplyOpenAISpend sets the observed cumulative spend for the current OpenAI billing cycle.
@@ -317,6 +384,12 @@ func (l *Ledger) ApplyOpenAISpend(spentUSD float64, now time.Time) {
 		spentUSD = l.OpenAI.MonthlyGrantUSD
 	}
 	l.OpenAI.SpentUSD = round2(spentUSD)
+}
+
+// ApplyOpenAIUsage records cycle token/request usage returned by /v1/organization/usage/completions.
+func (l *Ledger) ApplyOpenAIUsage(stats OpenAIUsageStats, now time.Time) {
+	l.AdvanceCycles(now)
+	l.OpenAI.CycleUsage = stats
 }
 
 // AddOpenAISpend increments OpenAI spend for the current cycle (for manual logging).
@@ -378,6 +451,187 @@ func (l *Ledger) LogColabUsage(gpu string, hours float64, rates map[string]float
 	updated, dec, short := DepleteFIFO(l.Colab.Buckets, ccuNeeded, now.UTC())
 	l.Colab.Buckets = updated
 	return round2(dec), rate, round2(short), nil
+}
+
+// LogGoogleAICredits deducts AI Credits from the monthly expiring pool first,
+// spilling over into non-expiring TopUpCredits if monthly credits are exhausted.
+func (l *Ledger) LogGoogleAICredits(amount float64, now time.Time) (fromMonthly, fromTopUp, shortfall float64, err error) {
+	if amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return 0, 0, 0, fmt.Errorf("credits must be a positive number (got %v)", amount)
+	}
+	l.AdvanceCycles(now)
+
+	monthlyRem := math.Max(0, l.GoogleAICredits.MonthlyGrantCredits-l.GoogleAICredits.SpentMonthlyCredits)
+	takeMonthly := math.Min(monthlyRem, amount)
+	l.GoogleAICredits.SpentMonthlyCredits = round2(l.GoogleAICredits.SpentMonthlyCredits + takeMonthly)
+	need := round2(amount - takeMonthly)
+
+	takeTopUp := math.Min(math.Max(0, l.GoogleAICredits.TopUpCredits), need)
+	l.GoogleAICredits.TopUpCredits = round2(math.Max(0, l.GoogleAICredits.TopUpCredits-takeTopUp))
+	short := round2(math.Max(0, need-takeTopUp))
+
+	return round2(takeMonthly), round2(takeTopUp), short, nil
+}
+
+// AddBucket inserts a manually seeded FIFO rollover bucket (for previously accumulated
+// GCP 12-month credits or Colab 90-day CCUs) with an explicit expiry date.
+func (l *Ledger) AddBucket(pool string, amount float64, expiresAt time.Time, now time.Time) error {
+	if amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return fmt.Errorf("bucket amount must be positive (got %v)", amount)
+	}
+	nowUTC := now.UTC()
+	expUTC := expiresAt.UTC()
+	if !expUTC.After(nowUTC) {
+		return fmt.Errorf("expiry date %s must be in the future", expUTC.Format("2006-01-02"))
+	}
+	l.AdvanceCycles(nowUTC)
+
+	switch strings.ToLower(strings.TrimSpace(pool)) {
+	case "gcp_credits":
+		grantedAt := expUTC.AddDate(0, -GCPRolloverMonths, 0)
+		l.GCP.Buckets = append(l.GCP.Buckets, Bucket{
+			ID:        fmt.Sprintf("gcp-seed-%s", expUTC.Format("2006-01-02")),
+			GrantedAt: grantedAt,
+			ExpiresAt: expUTC,
+			Total:     round2(math.Max(amount, l.GCP.MonthlyGrantUSD)),
+			Remaining: round2(amount),
+		})
+		l.GCP.Buckets = pruneAndSortBuckets(l.GCP.Buckets, nowUTC)
+		return nil
+	case "colab_ccu":
+		grantedAt := expUTC.Add(-ColabRolloverDays * 24 * time.Hour)
+		l.Colab.Buckets = append(l.Colab.Buckets, Bucket{
+			ID:        fmt.Sprintf("colab-seed-%s", expUTC.Format("2006-01-02")),
+			GrantedAt: grantedAt,
+			ExpiresAt: expUTC,
+			Total:     round2(math.Max(amount, l.Colab.MonthlyGrantCCU)),
+			Remaining: round2(amount),
+		})
+		l.Colab.Buckets = pruneAndSortBuckets(l.Colab.Buckets, nowUTC)
+		return nil
+	default:
+		return fmt.Errorf("add-bucket supports gcp_credits or colab_ccu (got %q)", pool)
+	}
+}
+
+// SetBalance sets the current observed balance of a pool directly so users can seed
+// previously accumulated credits (GCP 12m buckets, Colab 90d banked CCUs, Google AI Credits,
+// or OpenAI remaining/prepaid balance) without manually crafting ledger.json.
+func (l *Ledger) SetBalance(pool string, remaining float64, extra float64, now time.Time) error {
+	if remaining < 0 || math.IsNaN(remaining) || math.IsInf(remaining, 0) {
+		return fmt.Errorf("balance must be >= 0 (got %v)", remaining)
+	}
+	if extra < 0 || math.IsNaN(extra) || math.IsInf(extra, 0) {
+		return fmt.Errorf("extra/top-up balance must be >= 0 (got %v)", extra)
+	}
+	nowUTC := now.UTC()
+	l.AdvanceCycles(nowUTC)
+
+	switch strings.ToLower(strings.TrimSpace(pool)) {
+	case "openai_api":
+		if remaining > l.OpenAI.MonthlyGrantUSD {
+			// Overflow above the monthly grant is treated as prepaid balance unless extra was specified.
+			l.OpenAI.SpentUSD = 0
+			if extra > 0 {
+				l.OpenAI.PrepaidBalanceUSD = round2(extra)
+			} else {
+				l.OpenAI.PrepaidBalanceUSD = round2(remaining - l.OpenAI.MonthlyGrantUSD)
+			}
+		} else {
+			l.OpenAI.SpentUSD = round2(l.OpenAI.MonthlyGrantUSD - remaining)
+			if extra >= 0 {
+				l.OpenAI.PrepaidBalanceUSD = round2(extra)
+			}
+		}
+		return nil
+
+	case "gcp_credits":
+		grant := l.GCP.MonthlyGrantUSD
+		if grant <= 0 {
+			grant = GCPMonthlyGrantUSD
+		}
+		curStart, _ := CycleBounds(nowUTC, l.GCP.CycleStartDay)
+		buckets := buildSeededMonthlyBuckets("gcp", remaining, grant, curStart, 12, func(g time.Time) time.Time {
+			return g.AddDate(0, GCPRolloverMonths, 0)
+		})
+		l.GCP.Buckets = pruneAndSortBuckets(buckets, nowUTC)
+		l.GCP.LastGrantedAt = curStart
+		return nil
+
+	case "colab_ccu":
+		grant := l.Colab.MonthlyGrantCCU
+		if grant <= 0 {
+			grant = ColabMonthlyGrantCCU
+		}
+		totalCCU := round2(remaining + extra)
+		curStart, _ := CycleBounds(nowUTC, l.Colab.CycleStartDay)
+		buckets := buildSeededMonthlyBuckets("colab", totalCCU, grant, curStart, 3, func(g time.Time) time.Time {
+			return g.Add(ColabRolloverDays * 24 * time.Hour)
+		})
+		l.Colab.Buckets = pruneAndSortBuckets(buckets, nowUTC)
+		l.Colab.LastGrantedAt = curStart
+		return nil
+
+	case "google_ai_credits":
+		grant := l.GoogleAICredits.MonthlyGrantCredits
+		if grant <= 0 {
+			grant = GoogleAIMonthlyGrantCredits
+		}
+		if remaining > grant {
+			l.GoogleAICredits.SpentMonthlyCredits = 0
+			if extra > 0 {
+				l.GoogleAICredits.TopUpCredits = round2(extra)
+			} else {
+				l.GoogleAICredits.TopUpCredits = round2(remaining - grant)
+			}
+		} else {
+			l.GoogleAICredits.SpentMonthlyCredits = round2(grant - remaining)
+			l.GoogleAICredits.TopUpCredits = round2(extra)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown pool %q (expected openai_api, gcp_credits, colab_ccu, or google_ai_credits)", pool)
+	}
+}
+
+// buildSeededMonthlyBuckets distributes an accumulated balance across newest -> older monthly
+// FIFO batches (up to maxMonths) so older banked credits sit at the front of the FIFO queue.
+func buildSeededMonthlyBuckets(prefix string, totalRemaining, monthlyGrant float64, curStart time.Time, maxMonths int, expiryFn func(time.Time) time.Time) []Bucket {
+	if totalRemaining <= 0 {
+		return []Bucket{
+			{
+				ID:        fmt.Sprintf("%s-%s", prefix, curStart.Format("2006-01-02")),
+				GrantedAt: curStart,
+				ExpiresAt: expiryFn(curStart),
+				Total:     round2(monthlyGrant),
+				Remaining: 0,
+			},
+		}
+	}
+
+	buckets := make([]Bucket, 0, maxMonths)
+	left := round2(totalRemaining)
+	for m := 0; m < maxMonths && left > 0; m++ {
+		grantedAt := curStart.AddDate(0, -m, 0)
+		var alloc float64
+		if m == maxMonths-1 {
+			// Put any remaining balance into the oldest slot so totalRemaining is preserved verbatim.
+			alloc = left
+		} else {
+			alloc = math.Min(monthlyGrant, left)
+		}
+		totalCap := math.Max(monthlyGrant, alloc)
+		buckets = append(buckets, Bucket{
+			ID:        fmt.Sprintf("%s-%s", prefix, grantedAt.Format("2006-01-02")),
+			GrantedAt: grantedAt,
+			ExpiresAt: expiryFn(grantedAt),
+			Total:     round2(totalCap),
+			Remaining: round2(alloc),
+		})
+		left = round2(left - alloc)
+	}
+	return buckets
 }
 
 // SetClaim updates the claim flag on openai_api or gcp_credits.
@@ -450,7 +704,6 @@ func DepleteFIFO(buckets []Bucket, amount float64, now time.Time) (updated []Buc
 		need = 0
 	}
 
-	// Keep non-empty batches; if all batches reached 0, retain the newest unexpired batch as 0/total.
 	kept := make([]Bucket, 0, len(active))
 	for _, b := range active {
 		if b.Remaining > 0 {
@@ -471,7 +724,7 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 
 	alerts := make([]Alert, 0)
 
-	// ── OpenAI API pool ─────────────────────────────────────────────────────
+	// ── 1. OpenAI API pool ──────────────────────────────────────────────────
 	oaiTotal := l.OpenAI.MonthlyGrantUSD
 	if oaiTotal <= 0 {
 		oaiTotal = OpenAIMonthlyGrantUSD
@@ -520,28 +773,30 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 		alerts = append(alerts, Alert{
 			ID:        "oai_claim",
 			Severity:  "warn",
-			Title:     "Manual Claim Pending · $100 OpenAI API Grant",
+			Title:     fmt.Sprintf("Manual Claim Pending · $%.0f OpenAI API Grant", oaiTotal),
 			DueInDays: claimDue,
 			ActionURL: OpenAIBillingURL,
 		})
 	}
 
 	oaiPool := OpenAIPool{
-		Label:          "OpenAI API",
-		Remaining:      oaiRemaining,
-		Total:          round2(oaiTotal),
-		UsedPct:        oaiUsedPct,
-		PaceTargetUSD:  idealSpend,
-		DailyTargetUSD: dailyTargetUSD,
-		Unit:           "USD",
-		ResetAt:        l.OpenAI.CurrentCycleResetAt,
-		DaysLeft:       daysLeft,
-		Rollover:       false,
-		Claimed:        l.OpenAI.Claimed,
-		Status:         oaiStatus,
+		Label:             "OpenAI API",
+		Remaining:         oaiRemaining,
+		Total:             round2(oaiTotal),
+		PrepaidBalanceUSD: round2(l.OpenAI.PrepaidBalanceUSD),
+		UsedPct:           oaiUsedPct,
+		PaceTargetUSD:     idealSpend,
+		DailyTargetUSD:    dailyTargetUSD,
+		Unit:              "USD",
+		ResetAt:           l.OpenAI.CurrentCycleResetAt,
+		DaysLeft:          daysLeft,
+		Rollover:          false,
+		Claimed:           l.OpenAI.Claimed,
+		Status:            oaiStatus,
+		Usage:             l.OpenAI.CycleUsage,
 	}
 
-	// ── GCP Ultra pool (12-month FIFO) ──────────────────────────────────────
+	// ── 2. GCP Ultra pool (12-month FIFO) ───────────────────────────────────
 	gcpBuckets := pruneAndSortBuckets(l.GCP.Buckets, nowUTC)
 	gcpRemaining := 0.0
 	gcpTotal := 0.0
@@ -583,7 +838,7 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 		alerts = append(alerts, Alert{
 			ID:        "gcp_claim",
 			Severity:  "warn",
-			Title:     "Link Google Developer Benefit · $40/mo GCP Credits",
+			Title:     fmt.Sprintf("Link Google Developer Benefit · $%.0f/mo GCP Credits", l.GCP.MonthlyGrantUSD),
 			DueInDays: 0,
 			ActionURL: GCPBillingURL,
 		})
@@ -606,7 +861,7 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 		Buckets:      gcpSummaries,
 	}
 
-	// ── Colab CCU pool (90-day FIFO) ────────────────────────────────────────
+	// ── 3. Colab CCU pool (90-day FIFO) ─────────────────────────────────────
 	colabBuckets := pruneAndSortBuckets(l.Colab.Buckets, nowUTC)
 	colabSummaries := make([]BucketSummary, 0, len(colabBuckets))
 	for _, b := range colabBuckets {
@@ -642,7 +897,6 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 			colabUsedPct = round1(clampFloat(((newest.Total-newest.Remaining)/newest.Total)*100.0, 0, 100))
 		}
 
-		// Find earliest non-empty batch for next expiry and daily burn target.
 		var earliest *Bucket
 		for i := range colabBuckets {
 			if colabBuckets[i].Remaining > 0 {
@@ -686,13 +940,61 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 		Buckets:        colabSummaries,
 	}
 
+	// ── 4. Google AI Credits (Flow / Whisk / Veo — hard monthly reset + top-up) ──
+	aiTotal := l.GoogleAICredits.MonthlyGrantCredits
+	if aiTotal <= 0 {
+		aiTotal = GoogleAIMonthlyGrantCredits
+	}
+	aiRemFloat := clampFloat(aiTotal-l.GoogleAICredits.SpentMonthlyCredits, 0, aiTotal)
+	aiUsedFloat := aiTotal - aiRemFloat
+	aiUsedPct := round1((aiUsedFloat / aiTotal) * 100.0)
+
+	aiCycleDur := l.GoogleAICredits.CurrentCycleResetAt.Sub(l.GoogleAICredits.CurrentCycleStart).Hours() / 24.0
+	if aiCycleDur <= 0 {
+		aiCycleDur = 30.0
+	}
+	aiElapsed := clampFloat(nowUTC.Sub(l.GoogleAICredits.CurrentCycleStart).Hours()/24.0, 0, aiCycleDur)
+	aiIdealSpend := aiTotal * (aiElapsed / aiCycleDur)
+	aiDaysLeft := int(math.Ceil(l.GoogleAICredits.CurrentCycleResetAt.Sub(nowUTC).Hours() / 24.0))
+	if aiDaysLeft < 0 {
+		aiDaysLeft = 0
+	}
+	aiDailyTarget := 0
+	if aiRemFloat > 0 {
+		aiDailyTarget = int(math.Round(aiRemFloat / math.Max(float64(aiDaysLeft), 1.0)))
+	}
+
+	aiStatus := StatusOK
+	if aiRemFloat <= 0 && l.GoogleAICredits.TopUpCredits <= 0 {
+		aiStatus = StatusDepleted
+	} else if (aiDaysLeft <= 7 && aiRemFloat > aiTotal*0.20) || (aiIdealSpend-aiUsedFloat > aiTotal*0.15) {
+		aiStatus = StatusUnderBurning
+	}
+
+	aiPool := GoogleAICreditsPool{
+		Label:              "AI Credits",
+		Remaining:          int(math.Round(aiRemFloat)),
+		Total:              int(math.Round(aiTotal)),
+		TopUpCredits:       int(math.Round(math.Max(0, l.GoogleAICredits.TopUpCredits))),
+		UsedPct:            aiUsedPct,
+		PaceTargetCredits:  int(math.Round(aiIdealSpend)),
+		DailyTargetCredits: aiDailyTarget,
+		Unit:               "CREDITS",
+		ResetAt:            l.GoogleAICredits.CurrentCycleResetAt,
+		DaysLeft:           aiDaysLeft,
+		Rollover:           false,
+		Claimed:            true,
+		Status:             aiStatus,
+	}
+
 	return StateSnapshot{
 		UpdatedAt: nowUTC,
 		Alerts:    alerts,
 		Pools: Pools{
-			OpenAIAPI:  oaiPool,
-			GCPCredits: gcpPool,
-			ColabCCU:   colabPool,
+			OpenAIAPI:       oaiPool,
+			GCPCredits:      gcpPool,
+			ColabCCU:        colabPool,
+			GoogleAICredits: aiPool,
 		},
 	}
 }

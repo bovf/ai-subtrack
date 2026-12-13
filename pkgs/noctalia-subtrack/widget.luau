@@ -1,7 +1,7 @@
 --!nonstrict
 -- AI SubTrack Bar Widget (Noctalia Shell Plugin API v3)
 -- Polls ~/.local/state/subtrack/state.json every 10s and renders a compact flat
--- dark-surface pill. Click toggles the companion 340px popout panel.
+-- dark-surface pill covering OpenAI API, GCP Ultra, Colab CCUs, and Google AI Credits.
 
 local STATE_PATH = "~/.local/state/subtrack/state.json"
 local PANEL_ID = "local/noctalia-subtrack:panel"
@@ -16,6 +16,7 @@ local AMBER = "#FF9F0A"
 local AMBER_BG = "#2B2214"
 local EMERALD = "#30D158"
 local BLUE = "#0A84FF"
+local VIOLET = "#BF5AF2"
 local TEXT_PRIMARY = "#F2F2F7"
 local TEXT_MUTED = "#9A9AA6"
 
@@ -73,7 +74,6 @@ local function parseIso8601Utc(ts: any): number?
     return nil
   end
 
-  -- Adjust local interpretation to UTC using current timezone offset.
   local now = os.time()
   local utcNow = os.date("!*t", now)
   if type(utcNow) == "table" then
@@ -117,13 +117,16 @@ local function formatDollarsShort(n: number): string
   return string.format("$%d", math.floor(math.max(0, n)))
 end
 
-local function formatCcuCompact(n: number): string
+local function formatCompactCount(n: number, suffix: string): string
   local clamped = math.max(0, n)
+  if clamped >= 10000 then
+    return string.format("%dk%s", math.floor(clamped / 1000 + 0.5), suffix)
+  end
   if clamped >= 1000 then
     local tenths = math.floor((clamped / 1000) * 10) / 10
-    return string.format("%.1fk CCU", tenths)
+    return string.format("%.1fk%s", tenths, suffix)
   end
-  return string.format("%d CCU", math.floor(clamped + 0.5))
+  return string.format("%d%s", math.floor(clamped + 0.5), suffix)
 end
 
 local function loadState()
@@ -163,7 +166,7 @@ local function isAlertState(data: any): (boolean, string)
         return true, string.format("CLAIM OAI %s", formatDollarsShort(total))
       end
       if id == "gcp_claim" then
-        return true, "LINK GCP $40"
+        return true, "LINK GCP CREDITS"
       end
       local title = safeStr(first.title, "Action required")
       return true, title
@@ -185,7 +188,6 @@ end
 local function render()
   local vertical = barWidget.isVertical()
 
-  -- Missing or unreadable state.json: degrade gracefully without nil errors.
   if type(currentState) ~= "table" or type(currentState.pools) ~= "table" then
     barWidget.setTooltip("AI SubTrack · state unavailable (" .. safeStr(lastError, "run subtrack sync") .. ")")
     if vertical then
@@ -220,12 +222,18 @@ local function render()
   local oai = safeTable(pools.openai_api) or {}
   local gcp = safeTable(pools.gcp_credits) or {}
   local colab = safeTable(pools.colab_ccu) or {}
+  local aiCreds = safeTable(pools.google_ai_credits)
 
   local oaiRem = safeNum(oai.remaining, 0)
   local oaiDays = math.max(0, math.floor(safeNum(oai.days_left, 0)))
+  local oaiPrepaid = safeNum(oai.prepaid_balance_usd, 0)
   local gcpRem = safeNum(gcp.remaining, 0)
   local colabRem = safeNum(colab.remaining, 0)
   local colabBank = safeNum(colab.banked_extra, 0)
+
+  local aiRem = safeNum(aiCreds and aiCreds.remaining, 0)
+  local aiTotal = safeNum(aiCreds and aiCreds.total, 0)
+  local aiTopUp = safeNum(aiCreds and aiCreds.topup_credits, 0)
 
   local age = ageSeconds(currentState.updated_at)
   local stale = (age ~= nil) and (age > STALE_AFTER_SEC)
@@ -235,8 +243,14 @@ local function render()
   if stale then
     syncLabel = syncLabel .. " (stale)"
   end
-  barWidget.setTooltip({
-    { key = "OpenAI API", value = string.format("$%.2f left · %dd (%s)", oaiRem, oaiDays, safeStr(oai.status, "OK")) },
+
+  local oaiTip = string.format("$%.2f left · %dd (%s)", oaiRem, oaiDays, safeStr(oai.status, "OK"))
+  if oaiPrepaid > 0 then
+    oaiTip = oaiTip .. string.format(" +$%.2f prepaid", oaiPrepaid)
+  end
+
+  local tooltipRows: { any } = {
+    { key = "OpenAI API", value = oaiTip },
     { key = "GCP Ultra", value = string.format("$%.2f / $%.2f", gcpRem, safeNum(gcp.total, 40)) },
     {
       key = "Colab CCUs",
@@ -244,8 +258,15 @@ local function render()
         and string.format("%d CCU (+%d bank)", math.floor(colabRem), math.floor(colabBank))
         or string.format("%d CCU", math.floor(colabRem)),
     },
-    { key = "Status", value = syncLabel },
-  })
+  }
+  if aiTotal > 0 then
+    local aiTip = aiTopUp > 0
+      and string.format("%d / %d (+%d top-up)", math.floor(aiRem), math.floor(aiTotal), math.floor(aiTopUp))
+      or string.format("%d / %d", math.floor(aiRem), math.floor(aiTotal))
+    table.insert(tooltipRows, { key = "AI Credits", value = aiTip })
+  end
+  table.insert(tooltipRows, { key = "Status", value = syncLabel })
+  barWidget.setTooltip(tooltipRows)
 
   if vertical then
     local iconColor = alertActive and AMBER or (stale and TEXT_MUTED or EMERALD)
@@ -296,15 +317,25 @@ local function render()
   local oaiColor = safeStr(oai.status, "OK") == "UNDER_BURNING" and AMBER or EMERALD
   local oaiLabel = string.format("OAI %s · %dd", formatDollarsShort(oaiRem), oaiDays)
   local gcpLabel = string.format("GCP %s", formatDollarsShort(gcpRem))
-  local ccuLabel = formatCcuCompact(colabRem)
+  local ccuLabel = formatCompactCount(colabRem + colabBank, " CCU")
 
-  local children = {
+  local children: { any } = {
     ui.label({ text = oaiLabel, fontSize = 12, fontWeight = "semibold", color = oaiColor }),
     ui.label({ text = "|", fontSize = 11, color = BORDER }),
     ui.label({ text = gcpLabel, fontSize = 12, fontWeight = "medium", color = BLUE }),
     ui.label({ text = "|", fontSize = 11, color = BORDER }),
     ui.label({ text = ccuLabel, fontSize = 12, fontWeight = "medium", color = TEXT_PRIMARY }),
   }
+
+  if aiTotal > 0 then
+    table.insert(children, ui.label({ text = "|", fontSize = 11, color = BORDER }))
+    table.insert(children, ui.label({
+      text = formatCompactCount(aiRem + aiTopUp, " AI"),
+      fontSize = 12,
+      fontWeight = "medium",
+      color = VIOLET,
+    }))
+  end
 
   if stale then
     table.insert(children, ui.label({ text = "·", fontSize = 11, color = TEXT_MUTED }))

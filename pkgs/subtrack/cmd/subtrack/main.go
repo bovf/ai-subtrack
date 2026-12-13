@@ -19,7 +19,7 @@ import (
 	"github.com/local/ai-subtrack/pkgs/subtrack/internal/tui"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -104,6 +104,12 @@ func run(args []string) error {
 		return runLogGCP(cfg, ledgerPath, statePath, rest[1:])
 	case "log-openai":
 		return runLogOpenAI(cfg, ledgerPath, statePath, rest[1:])
+	case "log-ai-credits":
+		return runLogAICredits(cfg, ledgerPath, statePath, rest[1:])
+	case "set-balance":
+		return runSetBalance(cfg, ledgerPath, statePath, rest[1:])
+	case "add-bucket":
+		return runAddBucket(cfg, ledgerPath, statePath, rest[1:])
 	case "init-config":
 		return runInitConfig(configPath)
 	case "help":
@@ -131,10 +137,10 @@ func resolveStatePaths(stateDir string) (string, string, error) {
 
 func loadOrInitState(cfg config.Config, ledgerPath, statePath string, now time.Time) (ledger.StateSnapshot, error) {
 	snap, err := state.LoadState(statePath)
-	if err == nil {
+	if err == nil && snap.Pools.GoogleAICredits.Total > 0 {
 		return snap, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return snap, err
 	}
 	l, _, err := state.LoadOrInitLedger(ledgerPath, cfg, now)
@@ -158,11 +164,13 @@ func runSync(cfg config.Config, ledgerPath, statePath string) error {
 	oai := summary.Snapshot.Pools.OpenAIAPI
 	gcp := summary.Snapshot.Pools.GCPCredits
 	colab := summary.Snapshot.Pools.ColabCCU
-	fmt.Printf("Synced %s · OAI $%.2f/$%.2f (%s) | GCP $%.2f/$%.2f | Colab %d/%d CCU (+%d bank)\n",
+	ai := summary.Snapshot.Pools.GoogleAICredits
+	fmt.Printf("Synced %s · OAI $%.2f/$%.2f (%s) | GCP $%.2f/$%.2f | Colab %d/%d (+%d bank) | AI %d/%d (+%d top-up)\n",
 		statePath,
 		oai.Remaining, oai.Total, oai.Status,
 		gcp.Remaining, gcp.Total,
 		colab.Remaining, colab.Total, colab.BankedExtra,
+		ai.Remaining, ai.Total, ai.TopUpCredits,
 	)
 	return nil
 }
@@ -287,6 +295,100 @@ func runLogOpenAI(cfg config.Config, ledgerPath, statePath string, args []string
 	return nil
 }
 
+func runLogAICredits(cfg config.Config, ledgerPath, statePath string, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: subtrack log-ai-credits <credits>  (e.g., subtrack log-ai-credits 1500)")
+	}
+	amount, err := strconv.ParseFloat(args[0], 64)
+	if err != nil {
+		return fmt.Errorf("invalid credits amount %q: %w", args[0], err)
+	}
+	now := time.Now()
+	l, _, err := state.LoadOrInitLedger(ledgerPath, cfg, now)
+	if err != nil {
+		return err
+	}
+	fromMonthly, fromTopUp, shortfall, err := l.LogGoogleAICredits(amount, now)
+	if err != nil {
+		return err
+	}
+	snap, err := state.SaveAll(ledgerPath, statePath, l, now)
+	if err != nil {
+		return err
+	}
+	ai := snap.Pools.GoogleAICredits
+	fmt.Printf("Logged %.0f Google AI Credits (%.0f monthly, %.0f top-up) -> remaining %d/%d (+%d top-up)\n",
+		fromMonthly+fromTopUp, fromMonthly, fromTopUp, ai.Remaining, ai.Total, ai.TopUpCredits)
+	if shortfall > 0 {
+		fmt.Fprintf(os.Stderr, "warning: usage exceeded active Google AI Credits by %.0f\n", shortfall)
+	}
+	return nil
+}
+
+func runSetBalance(cfg config.Config, ledgerPath, statePath string, args []string) error {
+	fs := flag.NewFlagSet("set-balance", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var extra float64
+	fs.Float64Var(&extra, "extra", 0, "optional extra balance (AI Credits top-up, OpenAI prepaid USD, or Colab banked CCUs)")
+	fs.Float64Var(&extra, "topup", 0, "alias for --extra")
+	fs.Float64Var(&extra, "prepaid", 0, "alias for --extra")
+	fs.Float64Var(&extra, "banked", 0, "alias for --extra")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		return fmt.Errorf("usage: subtrack set-balance [--extra <n>] <openai_api|gcp_credits|colab_ccu|google_ai_credits> <amount>")
+	}
+	pool := fs.Arg(0)
+	amount, err := strconv.ParseFloat(fs.Arg(1), 64)
+	if err != nil {
+		return fmt.Errorf("invalid amount %q: %w", fs.Arg(1), err)
+	}
+	now := time.Now()
+	l, _, err := state.LoadOrInitLedger(ledgerPath, cfg, now)
+	if err != nil {
+		return err
+	}
+	if err := l.SetBalance(pool, amount, extra, now); err != nil {
+		return err
+	}
+	snap, err := state.SaveAll(ledgerPath, statePath, l, now)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Updated %s balance (amount=%.2f, extra=%.2f) -> saved %s\n", pool, amount, extra, statePath)
+	_ = snap
+	return nil
+}
+
+func runAddBucket(cfg config.Config, ledgerPath, statePath string, args []string) error {
+	if len(args) != 3 {
+		return fmt.Errorf("usage: subtrack add-bucket <gcp_credits|colab_ccu> <amount> <expires_YYYY-MM-DD>")
+	}
+	pool := args[0]
+	amount, err := strconv.ParseFloat(args[1], 64)
+	if err != nil {
+		return fmt.Errorf("invalid amount %q: %w", args[1], err)
+	}
+	exp, err := time.Parse("2006-01-02", strings.TrimSpace(args[2]))
+	if err != nil {
+		return fmt.Errorf("invalid expiry date %q (expected YYYY-MM-DD): %w", args[2], err)
+	}
+	now := time.Now()
+	l, _, err := state.LoadOrInitLedger(ledgerPath, cfg, now)
+	if err != nil {
+		return err
+	}
+	if err := l.AddBucket(pool, amount, exp.UTC(), now); err != nil {
+		return err
+	}
+	if _, err := state.SaveAll(ledgerPath, statePath, l, now); err != nil {
+		return err
+	}
+	fmt.Printf("Added %.2f FIFO bucket to %s (expires %s) -> updated %s\n", amount, pool, exp.Format("2006-01-02"), statePath)
+	return nil
+}
+
 func runInitConfig(configPath string) error {
 	path := configPath
 	if path == "" {
@@ -353,6 +455,37 @@ func runWatch(cfg config.Config, ledgerPath, statePath string) error {
 			}
 			return fmt.Sprintf("Deducted %.2f CCU (%s %.2fh @ %.1f/hr)", deducted, gpu, hours, rate), snap, nil
 		},
+		OnLogAICredits: func(credits float64) (string, ledger.StateSnapshot, error) {
+			now := time.Now()
+			l, _, err := state.LoadOrInitLedger(ledgerPath, cfg, now)
+			if err != nil {
+				return "", ledger.StateSnapshot{}, err
+			}
+			m, tu, _, err := l.LogGoogleAICredits(credits, now)
+			if err != nil {
+				return "", ledger.StateSnapshot{}, err
+			}
+			snap, err := state.SaveAll(ledgerPath, statePath, l, now)
+			if err != nil {
+				return "", snap, err
+			}
+			return fmt.Sprintf("Logged %.0f AI Credits (%.0f monthly, %.0f top-up)", m+tu, m, tu), snap, nil
+		},
+		OnSetBalance: func(poolKey string, amount float64) (string, ledger.StateSnapshot, error) {
+			now := time.Now()
+			l, _, err := state.LoadOrInitLedger(ledgerPath, cfg, now)
+			if err != nil {
+				return "", ledger.StateSnapshot{}, err
+			}
+			if err := l.SetBalance(poolKey, amount, 0, now); err != nil {
+				return "", ledger.StateSnapshot{}, err
+			}
+			snap, err := state.SaveAll(ledgerPath, statePath, l, now)
+			if err != nil {
+				return "", snap, err
+			}
+			return fmt.Sprintf("Set %s balance to %.2f", poolKey, amount), snap, nil
+		},
 		OnSync: func(syncCtx context.Context) (string, ledger.StateSnapshot, error) {
 			tCtx, tCancel := context.WithTimeout(syncCtx, 25*time.Second)
 			defer tCancel()
@@ -369,20 +502,23 @@ func runWatch(cfg config.Config, ledgerPath, statePath string) error {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `ai-subtrack (%s) — Track ChatGPT Pro ($100/mo) and Google AI Ultra ($99.99/mo) credits
+	fmt.Fprintf(os.Stderr, `ai-subtrack (%s) — Track ChatGPT Pro and Google AI Ultra credits
 
 Usage:
-  subtrack [flags]                           Print plain Markdown/ASCII status table and exit
-  subtrack -w                                Launch live-refreshing watch TUI (1s tick)
-  subtrack sync                              Run one immediate poll cycle and update state.json
-  subtrack claim <openai_api|gcp_credits>    Mark a subscription credit grant as claimed
-  subtrack log-colab <gpu> <hours>           Deduct Colab CCUs FIFO (t4, l4, g4, a100)
-  subtrack log-gcp <usd>                     Deduct GCP Ultra credits FIFO (manual billing mode)
-  subtrack log-openai <usd>                  Record manual OpenAI API spend for current cycle
-  subtrack init-config                       Write starter ~/.config/subtrack/config.toml
+  subtrack [flags]                                     Print plain Markdown/ASCII status table and exit
+  subtrack -w                                          Launch live-refreshing watch TUI (1s tick)
+  subtrack sync                                        Run one immediate poll cycle and update state.json
+  subtrack claim <openai_api|gcp_credits>              Mark a subscription credit grant as claimed
+  subtrack log-colab <gpu> <hours>                     Deduct Colab CCUs FIFO (t4, l4, g4, a100)
+  subtrack log-gcp <usd>                               Deduct GCP Ultra credits FIFO (manual billing mode)
+  subtrack log-openai <usd>                            Record manual OpenAI API spend for current cycle
+  subtrack log-ai-credits <credits>                    Deduct Google AI Credits (Flow/Veo; monthly then top-up)
+  subtrack set-balance [--extra <n>] <pool> <amount>   Seed real/accumulated balance for any pool
+  subtrack add-bucket <gcp_credits|colab_ccu> <amt> <YYYY-MM-DD>  Add an existing FIFO batch with expiry
+  subtrack init-config                                 Write starter ~/.config/subtrack/config.toml
 
 Flags:
-  -w, --watch             Interactive watch mode with single-key actions ([c],[g],[r],[o],[q])
+  -w, --watch             Interactive watch mode ([c],[g],[a],[b],[r],[o],[q])
   --json                  Print raw state.json snapshot to stdout
   --config <path>         Path to config.toml (default ~/.config/subtrack/config.toml)
   --state-dir <dir>       Override state directory (default ~/.local/state/subtrack)

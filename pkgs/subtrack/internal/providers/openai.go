@@ -27,6 +27,14 @@ type OpenAISpendResult struct {
 	Buckets    int
 }
 
+// OpenAIUsageResult holds token & request volume from GET /v1/organization/usage/completions.
+type OpenAIUsageResult struct {
+	Configured   bool
+	Requests     int64
+	InputTokens  int64
+	OutputTokens int64
+}
+
 // NewOpenAIClient creates an OpenAI Costs API poller with sensible defaults.
 func NewOpenAIClient(adminKey, baseURL string) *OpenAIClient {
 	if strings.TrimSpace(baseURL) == "" {
@@ -142,6 +150,94 @@ func (c *OpenAIClient) FetchCycleSpend(ctx context.Context, start, end time.Time
 		SpendUSD:   math.Round(totalUSD*100) / 100,
 		Buckets:    bucketCount,
 	}, nil
+}
+
+type openAIUsageResponse struct {
+	Data []struct {
+		Results []struct {
+			NumModelRequests int64 `json:"num_model_requests"`
+			InputTokens      int64 `json:"input_tokens"`
+			OutputTokens     int64 `json:"output_tokens"`
+		} `json:"results"`
+	} `json:"data"`
+	HasMore  bool   `json:"has_more"`
+	NextPage string `json:"next_page"`
+}
+
+// FetchCycleUsage sums model requests and input/output tokens from
+// GET /v1/organization/usage/completions across [start, end].
+func (c *OpenAIClient) FetchCycleUsage(ctx context.Context, start, end time.Time) (OpenAIUsageResult, error) {
+	if c.AdminKey == "" {
+		return OpenAIUsageResult{Configured: false}, nil
+	}
+
+	httpClient := c.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 20 * time.Second}
+	}
+
+	var out OpenAIUsageResult
+	out.Configured = true
+	pageToken := ""
+
+	for page := 0; page < 20; page++ {
+		q := url.Values{}
+		q.Set("start_time", strconv.FormatInt(start.UTC().Unix(), 10))
+		q.Set("end_time", strconv.FormatInt(end.UTC().Unix(), 10))
+		q.Set("bucket_width", "1d")
+		q.Set("limit", "31")
+		if pageToken != "" {
+			q.Set("page", pageToken)
+		}
+
+		endpoint := c.BaseURL + "/v1/organization/usage/completions?" + q.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return out, fmt.Errorf("build openai usage request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+c.AdminKey)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "ai-subtrack/1.0")
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return out, fmt.Errorf("poll openai usage: %w", err)
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return out, fmt.Errorf("read openai usage response: %w", readErr)
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			snippet := strings.TrimSpace(string(body))
+			if len(snippet) > 200 {
+				snippet = snippet[:200] + "..."
+			}
+			return out, fmt.Errorf("openai usage API returned HTTP %d: %s", resp.StatusCode, snippet)
+		}
+
+		var parsed openAIUsageResponse
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return out, fmt.Errorf("decode openai usage response: %w", err)
+		}
+
+		for _, bucket := range parsed.Data {
+			for _, res := range bucket.Results {
+				out.Requests += res.NumModelRequests
+				out.InputTokens += res.InputTokens
+				out.OutputTokens += res.OutputTokens
+			}
+		}
+
+		if !parsed.HasMore || parsed.NextPage == "" {
+			break
+		}
+		pageToken = parsed.NextPage
+	}
+
+	return out, nil
 }
 
 func parseFlexibleFloat(raw json.RawMessage) (float64, error) {

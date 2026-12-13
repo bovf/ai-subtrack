@@ -1,8 +1,8 @@
 --!nonstrict
 -- AI SubTrack Settings Window (Noctalia Shell Plugin API v3)
 -- Centered floating panel for editing ~/.config/subtrack/config.toml:
--- OpenAI billing cycle start day, Admin API key (masked), GCP billing mode,
--- and terminal command for launching `subtrack -w`.
+-- OpenAI billing cycle & monthly grant + Admin API key (masked),
+-- GCP billing mode & monthly grant, Google AI Credits tier, and Watch TUI launcher.
 
 local CONFIG_DIR = "~/.config/subtrack"
 local CONFIG_PATH = "~/.config/subtrack/config.toml"
@@ -32,11 +32,16 @@ local envKeyPresent = false
 
 local openaiApiKey = ""
 local openaiCycleDay = "1"
+local openaiMonthlyGrant = "100"
 local openaiBaseUrl = ""
 local gcpModeIndex = 0 -- 0 = manual, 1 = bigquery
 local gcpBqTable = ""
 local gcpCycleDay = "1"
+local gcpMonthlyGrant = "40"
 local colabCycleDay = "1"
+local colabMonthlyGrant = "2000"
+local googleAiCycleDay = "1"
+local googleAiMonthlyCredits = "25000"
 local terminalCmd = "foot -e subtrack -w"
 local gpuRates: { [string]: string } = {
   t4 = "1.9",
@@ -108,11 +113,16 @@ end
 local function resetDefaults()
   openaiApiKey = ""
   openaiCycleDay = "1"
+  openaiMonthlyGrant = "100"
   openaiBaseUrl = ""
   gcpModeIndex = 0
   gcpBqTable = ""
   gcpCycleDay = "1"
+  gcpMonthlyGrant = "40"
   colabCycleDay = "1"
+  colabMonthlyGrant = "2000"
+  googleAiCycleDay = "1"
+  googleAiMonthlyCredits = "25000"
   terminalCmd = "foot -e subtrack -w"
   gpuRates = {
     t4 = "1.9",
@@ -157,9 +167,9 @@ local function loadConfigFromDisk()
               openaiBaseUrl = unquoteTomlString(val) or ""
             elseif full == "openai_cycle_start_day" or full == "openai.cycle_start_day" then
               local n = tonumber(val)
-              if n then
-                openaiCycleDay = tostring(math.floor(n))
-              end
+              if n then openaiCycleDay = tostring(math.floor(n)) end
+            elseif full == "openai_monthly_grant_usd" or full == "openai.monthly_grant_usd" then
+              if tonumber(val) then openaiMonthlyGrant = val end
             elseif full == "gcp_billing_mode" or full == "gcp.billing_mode" then
               local mode = string.lower(trim(unquoteTomlString(val) or "manual"))
               gcpModeIndex = mode == "bigquery" and 1 or 0
@@ -167,19 +177,22 @@ local function loadConfigFromDisk()
               gcpBqTable = trim(unquoteTomlString(val) or "")
             elseif full == "gcp_cycle_start_day" or full == "gcp.cycle_start_day" then
               local n = tonumber(val)
-              if n then
-                gcpCycleDay = tostring(math.floor(n))
-              end
+              if n then gcpCycleDay = tostring(math.floor(n)) end
+            elseif full == "gcp_monthly_grant_usd" or full == "gcp.monthly_grant_usd" then
+              if tonumber(val) then gcpMonthlyGrant = val end
             elseif full == "colab_cycle_start_day" or full == "colab.cycle_start_day" then
               local n = tonumber(val)
-              if n then
-                colabCycleDay = tostring(math.floor(n))
-              end
+              if n then colabCycleDay = tostring(math.floor(n)) end
+            elseif full == "colab_monthly_grant_ccu" or full == "colab.monthly_grant_ccu" then
+              if tonumber(val) then colabMonthlyGrant = val end
+            elseif full == "google_ai_cycle_start_day" or full == "google_ai.cycle_start_day" then
+              local n = tonumber(val)
+              if n then googleAiCycleDay = tostring(math.floor(n)) end
+            elseif full == "google_ai_monthly_credits" or full == "google_ai.monthly_credits" then
+              if tonumber(val) then googleAiMonthlyCredits = val end
             elseif full == "terminal_cmd" then
               local s = trim(unquoteTomlString(val) or "")
-              if s ~= "" then
-                terminalCmd = s
-              end
+              if s ~= "" then terminalCmd = s end
             end
           end
         end
@@ -194,14 +207,32 @@ local function buildConfigToml(): (string?, string?)
     return nil, "OpenAI cycle start day must be an integer between 1 and 28."
   end
 
+  local oaiGrant = tonumber(trim(openaiMonthlyGrant))
+  if not oaiGrant or oaiGrant <= 0 then
+    return nil, "OpenAI monthly grant USD must be positive (e.g. 100)."
+  end
+
+  local gcpGrant = tonumber(trim(gcpMonthlyGrant))
+  if not gcpGrant or gcpGrant <= 0 then
+    return nil, "GCP monthly grant USD must be positive (e.g. 40 or 100)."
+  end
+
+  local aiDayNum = tonumber(trim(googleAiCycleDay))
+  if not aiDayNum or aiDayNum ~= math.floor(aiDayNum) or aiDayNum < 1 or aiDayNum > 28 then
+    return nil, "Google AI Credits cycle start day must be an integer between 1 and 28."
+  end
+
+  local aiGrant = tonumber(trim(googleAiMonthlyCredits))
+  if not aiGrant or aiGrant <= 0 then
+    return nil, "Google AI monthly credits must be positive (e.g. 25000)."
+  end
+
   local gcpDayNum = tonumber(trim(gcpCycleDay)) or 1
-  if gcpDayNum < 1 or gcpDayNum > 28 then
-    gcpDayNum = 1
-  end
+  if gcpDayNum < 1 or gcpDayNum > 28 then gcpDayNum = 1 end
   local colabDayNum = tonumber(trim(colabCycleDay)) or 1
-  if colabDayNum < 1 or colabDayNum > 28 then
-    colabDayNum = 1
-  end
+  if colabDayNum < 1 or colabDayNum > 28 then colabDayNum = 1 end
+  local colabGrant = tonumber(trim(colabMonthlyGrant)) or 2000
+  if colabGrant <= 0 then colabGrant = 2000 end
 
   local term = trim(terminalCmd)
   if term == "" then
@@ -222,6 +253,7 @@ local function buildConfigToml(): (string?, string?)
     "",
     "openai_admin_key = " .. quoteTomlString(trim(openaiApiKey)),
     "openai_cycle_start_day = " .. tostring(dayNum),
+    "openai_monthly_grant_usd = " .. tostring(oaiGrant),
   }
   if trim(openaiBaseUrl) ~= "" then
     table.insert(lines, "openai_base_url = " .. quoteTomlString(trim(openaiBaseUrl)))
@@ -232,8 +264,13 @@ local function buildConfigToml(): (string?, string?)
   table.insert(lines, "gcp_billing_mode = " .. quoteTomlString(gcpMode))
   table.insert(lines, "gcp_bq_table = " .. quoteTomlString(bqTable))
   table.insert(lines, "gcp_cycle_start_day = " .. tostring(math.floor(gcpDayNum)))
+  table.insert(lines, "gcp_monthly_grant_usd = " .. tostring(gcpGrant))
   table.insert(lines, "")
   table.insert(lines, "colab_cycle_start_day = " .. tostring(math.floor(colabDayNum)))
+  table.insert(lines, "colab_monthly_grant_ccu = " .. tostring(colabGrant))
+  table.insert(lines, "")
+  table.insert(lines, "google_ai_cycle_start_day = " .. tostring(aiDayNum))
+  table.insert(lines, "google_ai_monthly_credits = " .. tostring(aiGrant))
   table.insert(lines, "")
   table.insert(lines, "# Command used by Noctalia Shell to launch the watch TUI")
   table.insert(lines, "terminal_cmd = " .. quoteTomlString(term))
@@ -283,7 +320,7 @@ local function render()
 
   local gcpCardChildren: { any } = {
     ui.row({ justify = "space_between", align = "center" }, {
-      ui.label({ text = "Google Cloud Billing", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
+      ui.label({ text = "Google AI Ultra (GCP & AI Credits)", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
       ui.button({
         text = isBigQuery and "BQ Export" or "GCP Billing",
         glyph = "external-link",
@@ -296,7 +333,45 @@ local function render()
         onClick = "onOpenGcpBilling",
       }),
     }),
-    fieldLabel("Billing Mode", nil),
+    ui.row({ gap = 8, align = "center" }, {
+      ui.column({ gap = 4, flexGrow = 1 }, {
+        fieldLabel("GCP Monthly ($)", "40 or 100"),
+        ui.input({
+          key = "gcp-grant-" .. tostring(formRev),
+          value = gcpMonthlyGrant,
+          placeholder = "40",
+          fontSize = 12,
+          controlSize = "sm",
+          onChange = "onGcpGrantChanged",
+          onSubmit = "onSaveClicked",
+        }),
+      }),
+      ui.column({ gap = 4, flexGrow = 1 }, {
+        fieldLabel("AI Credits / mo", "10k or 25k"),
+        ui.input({
+          key = "ai-grant-" .. tostring(formRev),
+          value = googleAiMonthlyCredits,
+          placeholder = "25000",
+          fontSize = 12,
+          controlSize = "sm",
+          onChange = "onAiGrantChanged",
+          onSubmit = "onSaveClicked",
+        }),
+      }),
+      ui.column({ gap = 4, width = 76 }, {
+        fieldLabel("AI Day", "1–28"),
+        ui.input({
+          key = "ai-day-" .. tostring(formRev),
+          value = googleAiCycleDay,
+          placeholder = "1",
+          fontSize = 12,
+          controlSize = "sm",
+          onChange = "onAiCycleDayChanged",
+          onSubmit = "onSaveClicked",
+        }),
+      }),
+    }),
+    fieldLabel("GCP Billing Mode", nil),
     ui.select({
       key = "gcp-mode-" .. tostring(formRev),
       options = GCP_MODE_LABELS,
@@ -334,7 +409,7 @@ local function render()
       align = "stretch",
     }, {
       ui.row({ justify = "space_between", align = "center" }, {
-        ui.label({ text = "OpenAI Pro ($100/mo)", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
+        ui.label({ text = "OpenAI Pro API Credits", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
         envKeyPresent
           and ui.row({ gap = 5, align = "center" }, {
             ui.box({ width = 6, height = 6, radius = 3, fill = EMERALD }),
@@ -352,15 +427,31 @@ local function render()
             onClick = "onOpenOpenAIBilling",
           }),
       }),
-      fieldLabel("Billing Cycle Start Day", "1 – 28"),
-      ui.input({
-        key = "oai-day-" .. tostring(formRev),
-        value = openaiCycleDay,
-        placeholder = "19",
-        fontSize = 12,
-        controlSize = "sm",
-        onChange = "onCycleDayChanged",
-        onSubmit = "onSaveClicked",
+      ui.row({ gap = 8, align = "center" }, {
+        ui.column({ gap = 4, flexGrow = 1 }, {
+          fieldLabel("Cycle Start Day", "1 – 28"),
+          ui.input({
+            key = "oai-day-" .. tostring(formRev),
+            value = openaiCycleDay,
+            placeholder = "25",
+            fontSize = 12,
+            controlSize = "sm",
+            onChange = "onCycleDayChanged",
+            onSubmit = "onSaveClicked",
+          }),
+        }),
+        ui.column({ gap = 4, flexGrow = 1 }, {
+          fieldLabel("Monthly Grant ($)", "100 / 200 / 500"),
+          ui.input({
+            key = "oai-grant-" .. tostring(formRev),
+            value = openaiMonthlyGrant,
+            placeholder = "100",
+            fontSize = 12,
+            controlSize = "sm",
+            onChange = "onOpenAIGrantChanged",
+            onSubmit = "onSaveClicked",
+          }),
+        }),
       }),
       ui.row({ justify = "space_between", align = "center" }, {
         ui.label({ text = "OpenAI Admin API Key", fontSize = 11, fontWeight = "medium", color = TEXT_PRIMARY }),
@@ -400,13 +491,13 @@ local function render()
         }),
       }),
       ui.label({
-        text = "Needs Org Owner Admin Key (sk-admin-…) · " .. apiKeyHint,
+        text = "Polls /organization/costs & usage · " .. apiKeyHint,
         fontSize = 10,
         color = TEXT_MUTED,
       }),
     }),
 
-    -- Card 2: GCP Billing
+    -- Card 2: Google AI Ultra (GCP + AI Credits)
     ui.column({
       fill = CARD_BG,
       border = BORDER,
@@ -428,7 +519,7 @@ local function render()
       align = "stretch",
     }, {
       ui.label({ text = "Watch TUI Launcher", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
-      fieldLabel("Terminal Command", "used by [Open TUI]"),
+      fieldLabel("Terminal Command", "used by [TUI]"),
       ui.input({
         key = "term-cmd-" .. tostring(formRev),
         value = terminalCmd,
@@ -519,6 +610,11 @@ function onCycleDayChanged(val)
   statusError = nil
 end
 
+function onOpenAIGrantChanged(val)
+  openaiMonthlyGrant = val or ""
+  statusError = nil
+end
+
 function onApiKeyChanged(val)
   openaiApiKey = val or ""
   statusError = nil
@@ -528,6 +624,21 @@ function onToggleShowKey()
   showApiKey = not showApiKey
   keyFieldRev = keyFieldRev + 1
   render()
+end
+
+function onGcpGrantChanged(val)
+  gcpMonthlyGrant = val or ""
+  statusError = nil
+end
+
+function onAiGrantChanged(val)
+  googleAiMonthlyCredits = val or ""
+  statusError = nil
+end
+
+function onAiCycleDayChanged(val)
+  googleAiCycleDay = val or ""
+  statusError = nil
 end
 
 function onGcpModeChanged(idx, _text)
@@ -597,7 +708,6 @@ function onSaveClicked()
   statusInfo = "Saved config.toml — running subtrack sync..."
   render()
 
-  -- Restrict permissions to 0600 (API key protection) and sync immediately.
   noctalia.runAsync('chmod 600 "$HOME/.config/subtrack/config.toml" && subtrack sync', function(res)
     saving = false
     if res and res.exitCode == 0 then

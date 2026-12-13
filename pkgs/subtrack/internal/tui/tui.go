@@ -20,30 +20,34 @@ import (
 
 // WatchOptions supplies callbacks for interactive watch mode (`subtrack -w`).
 type WatchOptions struct {
-	In            *os.File
-	Out           io.Writer
-	TickInterval  time.Duration
-	GPURates      map[string]float64
-	LoadSnapshot  func() (ledger.StateSnapshot, error)
-	OnToggleClaim func(poolKey string) (string, ledger.StateSnapshot, error)
-	OnLogColab    func(gpu string, hours float64) (string, ledger.StateSnapshot, error)
-	OnSync        func(ctx context.Context) (string, ledger.StateSnapshot, error)
-	OnOpenURL     func(url string) error
+	In              *os.File
+	Out             io.Writer
+	TickInterval    time.Duration
+	GPURates        map[string]float64
+	LoadSnapshot    func() (ledger.StateSnapshot, error)
+	OnToggleClaim   func(poolKey string) (string, ledger.StateSnapshot, error)
+	OnLogColab      func(gpu string, hours float64) (string, ledger.StateSnapshot, error)
+	OnLogAICredits  func(credits float64) (string, ledger.StateSnapshot, error)
+	OnSetBalance    func(poolKey string, amount float64) (string, ledger.StateSnapshot, error)
+	OnSync          func(ctx context.Context) (string, ledger.StateSnapshot, error)
+	OnOpenURL       func(url string) error
 }
 
 type poolRowMeta struct {
 	key        string
+	label      string
 	billingURL string
 }
 
 var poolOrder = []poolRowMeta{
-	{key: "openai_api", billingURL: ledger.OpenAIBillingURL},
-	{key: "gcp_credits", billingURL: ledger.GCPBillingURL},
-	{key: "colab_ccu", billingURL: ledger.ColabBillingURL},
+	{key: "openai_api", label: "OpenAI API", billingURL: ledger.OpenAIBillingURL},
+	{key: "gcp_credits", label: "GCP Ultra", billingURL: ledger.GCPBillingURL},
+	{key: "colab_ccu", label: "Colab CCUs", billingURL: ledger.ColabBillingURL},
+	{key: "google_ai_credits", label: "AI Credits", billingURL: ledger.GoogleAICreditsURL},
 }
 
 // RenderTable prints the plain Markdown/ASCII table for `subtrack` stdout and watch mode.
-// When watchMode is true, cursorIdx (0..2) highlights the selected pool with `>`.
+// When watchMode is true, cursorIdx (0..3) highlights the selected pool with `>`.
 func RenderTable(snap ledger.StateSnapshot, now time.Time, cursorIdx int, watchMode bool) string {
 	localNow := now.Local()
 	tzName, _ := localNow.Zone()
@@ -61,15 +65,16 @@ func RenderTable(snap ledger.StateSnapshot, now time.Time, cursorIdx int, watchM
 	oai := snap.Pools.OpenAIAPI
 	gcp := snap.Pools.GCPCredits
 	colab := snap.Pools.ColabCCU
+	ai := snap.Pools.GoogleAICredits
 
 	headers := []string{"POOL", "REMAINING", "USED", "PACE / TARGET", "EXPIRES / RESET", "STATUS"}
 	rows := [][]string{
 		{
 			formatPoolName(oai.Label, "OpenAI API", 0, cursorIdx, watchMode),
-			fmt.Sprintf("$%.2f / $%.2f", oai.Remaining, oai.Total),
+			formatOpenAIRemaining(oai),
 			fmt.Sprintf("%.1f%%", oai.UsedPct),
 			formatOpenAIPace(oai),
-			formatOpenAIReset(oai),
+			formatHardReset(oai.ResetAt, oai.DaysLeft),
 			formatOpenAIStatus(oai),
 		},
 		{
@@ -88,6 +93,17 @@ func RenderTable(snap ledger.StateSnapshot, now time.Time, cursorIdx int, watchM
 			formatRolloverExpiry(colab.NextExpiryAt, "90d"),
 			formatColabStatus(colab),
 		},
+	}
+
+	if ai.Total > 0 {
+		rows = append(rows, []string{
+			formatPoolName(ai.Label, "AI Credits", 3, cursorIdx, watchMode),
+			fmt.Sprintf("%s / %s", formatCommaInt(ai.Remaining), formatCommaInt(ai.Total)),
+			fmt.Sprintf("%.1f%%", ai.UsedPct),
+			formatAICreditsPace(ai),
+			formatHardReset(ai.ResetAt, ai.DaysLeft),
+			formatAICreditsStatus(ai),
+		})
 	}
 
 	widths := make([]int, len(headers))
@@ -128,8 +144,24 @@ func RenderTable(snap ledger.StateSnapshot, now time.Time, cursorIdx int, watchM
 		}
 	}
 
+	if oai.Usage.Requests > 0 {
+		fmt.Fprintf(&b, "[i] OpenAI Cycle Usage: %s reqs · %s in / %s out tokens\n",
+			formatCommaInt(int(oai.Usage.Requests)),
+			formatCompactTokens(oai.Usage.InputTokens),
+			formatCompactTokens(oai.Usage.OutputTokens),
+		)
+	}
+
 	if gcp.Claimed {
-		fmt.Fprintf(&b, "[x] Google Developer GCP link active ($%.2f/mo auto-credited)\n", ledger.GCPMonthlyGrantUSD)
+		if len(gcp.Buckets) > 1 {
+			parts := make([]string, 0, len(gcp.Buckets))
+			for _, bucket := range gcp.Buckets {
+				parts = append(parts, fmt.Sprintf("$%.2f (exp %s)", bucket.Remaining, bucket.ExpiresAt.Format("Jan 2006")))
+			}
+			fmt.Fprintf(&b, "[i] GCP FIFO Queue: %s\n", strings.Join(parts, " -> "))
+		} else {
+			fmt.Fprintf(&b, "[x] Google Developer GCP link active ($%.2f/mo auto-credited)\n", ledger.GCPMonthlyGrantUSD)
+		}
 	} else {
 		fmt.Fprintf(&b, "[ ] Google Developer GCP link pending (run: subtrack claim gcp_credits)\n")
 	}
@@ -148,6 +180,16 @@ func RenderTable(snap ledger.StateSnapshot, now time.Time, cursorIdx int, watchM
 			formatCommaInt(colab.Remaining),
 			colab.NextExpiryAt.Format("Jan 02"),
 		)
+	}
+
+	if ai.Total > 0 {
+		if ai.TopUpCredits > 0 {
+			fmt.Fprintf(&b, "[i] Google AI Credits (Flow/Veo): %s monthly + %s non-expiring top-up\n",
+				formatCommaInt(ai.Remaining), formatCommaInt(ai.TopUpCredits))
+		} else if ai.Status == ledger.StatusUnderBurning {
+			fmt.Fprintf(&b, "[!] Google AI Credits (Flow/Veo): %s credits forfeit %s (%s/day)\n",
+				formatCommaInt(ai.Remaining), ai.ResetAt.Format("Jan 02"), formatCommaInt(ai.DailyTargetCredits))
+		}
 	}
 
 	return b.String()
@@ -185,7 +227,6 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 		_, _ = fmt.Fprint(out, "\x1b[?25h\n")
 	}()
 
-	// Hide cursor during watch mode.
 	_, _ = fmt.Fprint(out, "\x1b[?25l")
 
 	sigCh := make(chan os.Signal, 2)
@@ -207,6 +248,8 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 		modeNormal promptMode = iota
 		modeLogGPU
 		modeLogHours
+		modeLogAICredits
+		modeSetBalance
 	)
 	mode := modeNormal
 	inputBuf := ""
@@ -230,9 +273,15 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 			fmt.Fprintf(&frame, "LOG COLAB HOURS (%s @ %.1f CCU/hr) > %s_\x1b[K\r\n",
 				chosenGPU, opts.GPURates[chosenGPU], inputBuf)
 			frame.WriteString("[Enter] deduct FIFO  [Esc] cancel\x1b[K\r\n")
+		case modeLogAICredits:
+			fmt.Fprintf(&frame, "LOG GOOGLE AI CREDITS SPENT (Flow/Veo) > %s_\x1b[K\r\n", inputBuf)
+			frame.WriteString("[Enter] deduct  [Esc] cancel\x1b[K\r\n")
+		case modeSetBalance:
+			fmt.Fprintf(&frame, "SET ACCUMULATED BALANCE (%s) > %s_\x1b[K\r\n", poolOrder[cursor].label, inputBuf)
+			frame.WriteString("[Enter] update balance  [Esc] cancel\x1b[K\r\n")
 		default:
 			fmt.Fprintf(&frame, "STATUS: %s\x1b[K\r\n", statusMsg)
-			frame.WriteString("[↑/↓ j/k] select  [c] toggle claim  [g] log GPU  [r] sync now  [o] open billing  [q] quit\x1b[K\r\n")
+			frame.WriteString("[↑/↓ j/k] select  [c] claim  [g] GPU  [a] AI creds  [b] set bal  [r] sync  [o] web  [q] quit\x1b[K\r\n")
 		}
 		frame.WriteString("\x1b[J")
 		_, _ = io.WriteString(out, frame.String())
@@ -264,14 +313,13 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 				continue
 			}
 
-			// Ctrl-C always exits cleanly.
 			if buf[0] == 3 {
 				return nil
 			}
 
 			if mode != modeNormal {
 				for _, b := range buf {
-					if b == 3 { // Ctrl-C
+					if b == 3 {
 						return nil
 					}
 					switch b {
@@ -279,7 +327,7 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 						mode = modeNormal
 						inputBuf = ""
 						chosenGPU = ""
-						statusMsg = "Cancelled GPU session entry"
+						statusMsg = "Cancelled"
 					case '\r', '\n':
 						val := strings.TrimSpace(inputBuf)
 						switch mode {
@@ -310,6 +358,36 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 							mode = modeNormal
 							inputBuf = ""
 							chosenGPU = ""
+						case modeLogAICredits:
+							creds, parseErr := strconv.ParseFloat(val, 64)
+							if parseErr != nil || creds <= 0 {
+								statusMsg = fmt.Sprintf("Invalid credits %q", val)
+							} else if opts.OnLogAICredits != nil {
+								msg, updated, logErr := opts.OnLogAICredits(creds)
+								if logErr != nil {
+									statusMsg = "Error: " + logErr.Error()
+								} else {
+									snap = updated
+									statusMsg = msg
+								}
+							}
+							mode = modeNormal
+							inputBuf = ""
+						case modeSetBalance:
+							amt, parseErr := strconv.ParseFloat(val, 64)
+							if parseErr != nil || amt < 0 {
+								statusMsg = fmt.Sprintf("Invalid balance %q", val)
+							} else if opts.OnSetBalance != nil {
+								msg, updated, setErr := opts.OnSetBalance(poolOrder[cursor].key, amt)
+								if setErr != nil {
+									statusMsg = "Error: " + setErr.Error()
+								} else {
+									snap = updated
+									statusMsg = msg
+								}
+							}
+							mode = modeNormal
+							inputBuf = ""
 						}
 					case 127, 8: // Backspace
 						if len(inputBuf) > 0 {
@@ -325,12 +403,11 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 				continue
 			}
 
-			// Normal watch-mode single-key commands.
 			if len(buf) >= 3 && buf[0] == 27 && buf[1] == '[' {
 				switch buf[2] {
-				case 'A': // Up arrow
+				case 'A':
 					cursor = (cursor + len(poolOrder) - 1) % len(poolOrder)
-				case 'B': // Down arrow
+				case 'B':
 					cursor = (cursor + 1) % len(poolOrder)
 				}
 				render()
@@ -358,6 +435,12 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 				mode = modeLogGPU
 				inputBuf = ""
 				chosenGPU = ""
+			case 'a', 'A':
+				mode = modeLogAICredits
+				inputBuf = ""
+			case 'b', 'B':
+				mode = modeSetBalance
+				inputBuf = ""
 			case 'r', 'R':
 				if opts.OnSync != nil {
 					statusMsg = "Syncing..."
@@ -424,6 +507,14 @@ func formatPoolName(label, fallback string, idx, cursorIdx int, watchMode bool) 
 	return "  " + name
 }
 
+func formatOpenAIRemaining(p ledger.OpenAIPool) string {
+	base := fmt.Sprintf("$%.2f / $%.2f", p.Remaining, p.Total)
+	if p.PrepaidBalanceUSD > 0 {
+		return fmt.Sprintf("%s (+$%.2f)", base, p.PrepaidBalanceUSD)
+	}
+	return base
+}
+
 func formatOpenAIPace(p ledger.OpenAIPool) string {
 	if p.Remaining <= 0 {
 		return "—"
@@ -431,11 +522,11 @@ func formatOpenAIPace(p ledger.OpenAIPool) string {
 	return fmt.Sprintf("$%.2f / day", p.DailyTargetUSD)
 }
 
-func formatOpenAIReset(p ledger.OpenAIPool) string {
-	if p.ResetAt.IsZero() {
+func formatHardReset(resetAt time.Time, daysLeft int) string {
+	if resetAt.IsZero() {
 		return "—"
 	}
-	return fmt.Sprintf("%s (%dd · HARD)", p.ResetAt.Format("Jan 02"), p.DaysLeft)
+	return fmt.Sprintf("%s (%dd · HARD)", resetAt.Format("Jan 02"), daysLeft)
 }
 
 func formatOpenAIStatus(p ledger.OpenAIPool) string {
@@ -479,6 +570,27 @@ func formatColabStatus(p ledger.ColabPool) string {
 	return base
 }
 
+func formatAICreditsPace(p ledger.GoogleAICreditsPool) string {
+	if p.DailyTargetCredits <= 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%s / day", formatCommaInt(p.DailyTargetCredits))
+}
+
+func formatAICreditsStatus(p ledger.GoogleAICreditsPool) string {
+	base := "OK"
+	switch p.Status {
+	case ledger.StatusUnderBurning:
+		base = "! UNDER-BURNING"
+	case ledger.StatusDepleted:
+		base = "DEPLETED"
+	}
+	if p.TopUpCredits > 0 {
+		return fmt.Sprintf("%s (+%s top-up)", base, formatCommaInt(p.TopUpCredits))
+	}
+	return base
+}
+
 func formatRolloverExpiry(t time.Time, window string) string {
 	if t.IsZero() {
 		return "—"
@@ -504,6 +616,16 @@ func formatRelativeAge(now, updated time.Time) string {
 		return fmt.Sprintf("%dh ago", int(d.Hours()))
 	}
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+}
+
+func formatCompactTokens(n int64) string {
+	if n >= 1_000_000 {
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000.0)
+	}
+	if n >= 1_000 {
+		return fmt.Sprintf("%.1fk", float64(n)/1_000.0)
+	}
+	return strconv.FormatInt(n, 10)
 }
 
 func formatCommaInt(n int) string {

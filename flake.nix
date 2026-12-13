@@ -169,6 +169,7 @@
           } ''
             luau-compile --binary ${./pkgs/noctalia-subtrack/widget.luau} > /dev/null
             luau-compile --binary ${./pkgs/noctalia-subtrack/panel.luau} > /dev/null
+            luau-compile --binary ${./pkgs/noctalia-subtrack/log.luau} > /dev/null
             luau-compile --binary ${./pkgs/noctalia-subtrack/settings.luau} > /dev/null
             touch "$out"
           '';

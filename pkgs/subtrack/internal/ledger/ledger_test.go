@@ -265,3 +265,68 @@ func TestAtomicStateJSONSerialization(t *testing.T) {
 		t.Fatalf("expected UNDER_BURNING after round-trip, got %s", loaded.Pools.OpenAIAPI.Status)
 	}
 }
+
+func TestGoogleAICreditsHardResetAndTopUpSpillover(t *testing.T) {
+	dec1 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	dec13 := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+
+	l := ledger.NewDefault(dec1, 1, 1, 1)
+	if err := l.SetBalance("google_ai_credits", 10000, 5000, dec13); err != nil {
+		t.Fatalf("SetBalance google_ai_credits failed: %v", err)
+	}
+
+	// Deduct 12,000 credits: consumes all 10,000 monthly + 2,000 from non-expiring top-up.
+	fromMonthly, fromTopUp, shortfall, err := l.LogGoogleAICredits(12000, dec13)
+	if err != nil {
+		t.Fatalf("LogGoogleAICredits failed: %v", err)
+	}
+	if fromMonthly != 10000 || fromTopUp != 2000 || shortfall != 0 {
+		t.Fatalf("unexpected deduction split: monthly=%.0f topup=%.0f shortfall=%.0f", fromMonthly, fromTopUp, shortfall)
+	}
+
+	snap := l.Snapshot(dec13)
+	if snap.Pools.GoogleAICredits.Remaining != 0 || snap.Pools.GoogleAICredits.TopUpCredits != 3000 {
+		t.Fatalf("expected 0 monthly + 3000 top-up, got %+v", snap.Pools.GoogleAICredits)
+	}
+
+	// Hard monthly reset on Jan 1 refills monthly allotment (25,000) while preserving 3,000 top-up.
+	jan2 := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	snapAfter := l.Snapshot(jan2)
+	if snapAfter.Pools.GoogleAICredits.Remaining != 25000 || snapAfter.Pools.GoogleAICredits.TopUpCredits != 3000 {
+		t.Fatalf("expected monthly reset to 25000 preserving 3000 top-up, got %+v", snapAfter.Pools.GoogleAICredits)
+	}
+}
+
+func TestSetBalanceAndAddBucketAccumulatedRollover(t *testing.T) {
+	dec13 := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	l := ledger.NewDefault(dec13, 1, 1, 1)
+
+	// Seed $120 accumulated GCP credits -> splits into 3 monthly $40 FIFO buckets.
+	if err := l.SetBalance("gcp_credits", 120.00, 0, dec13); err != nil {
+		t.Fatalf("SetBalance gcp_credits failed: %v", err)
+	}
+	snap := l.Snapshot(dec13)
+	if snap.Pools.GCPCredits.Remaining != 120.00 || len(snap.Pools.GCPCredits.Buckets) != 3 {
+		t.Fatalf("expected $120 across 3 GCP FIFO buckets, got $%.2f (%d buckets)",
+			snap.Pools.GCPCredits.Remaining, len(snap.Pools.GCPCredits.Buckets))
+	}
+
+	// Seed 4,840 accumulated Colab CCUs -> splits into 2,000 current + 2,840 banked across older 90-day batches.
+	if err := l.SetBalance("colab_ccu", 4840, 0, dec13); err != nil {
+		t.Fatalf("SetBalance colab_ccu failed: %v", err)
+	}
+	snap = l.Snapshot(dec13)
+	if snap.Pools.ColabCCU.Remaining != 2000 || snap.Pools.ColabCCU.BankedExtra != 2840 {
+		t.Fatalf("expected 2000 current + 2840 banked CCU, got %d + %d",
+			snap.Pools.ColabCCU.Remaining, snap.Pools.ColabCCU.BankedExtra)
+	}
+
+	// Add explicit extra GCP bucket expiring in 6 months.
+	if err := l.AddBucket("gcp_credits", 25.00, time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC), dec13); err != nil {
+		t.Fatalf("AddBucket failed: %v", err)
+	}
+	snap = l.Snapshot(dec13)
+	if snap.Pools.GCPCredits.Remaining != 145.00 {
+		t.Fatalf("expected $145.00 total GCP after AddBucket, got $%.2f", snap.Pools.GCPCredits.Remaining)
+	}
+}

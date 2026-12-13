@@ -14,6 +14,7 @@ import (
 type SyncSummary struct {
 	Snapshot    ledger.StateSnapshot
 	OpenAI      OpenAISpendResult
+	OpenAIUsage OpenAIUsageResult
 	GCP         GCPSpendResult
 	Initialized bool
 	Warnings    []string
@@ -31,7 +32,7 @@ func SyncOnce(ctx context.Context, cfg config.Config, ledgerPath, statePath stri
 	}
 	summary.Initialized = created
 
-	// 1. Poll OpenAI Organization Costs API if admin key is configured.
+	// 1. Poll OpenAI Organization Costs & Completions Usage APIs if admin key is configured.
 	oaiClient := NewOpenAIClient(cfg.OpenAIAdminKey, cfg.OpenAIBaseURL)
 	oaiRes, oaiErr := oaiClient.FetchCycleSpend(ctx, l.OpenAI.CurrentCycleStart, nowUTC)
 	summary.OpenAI = oaiRes
@@ -39,6 +40,19 @@ func SyncOnce(ctx context.Context, cfg config.Config, ledgerPath, statePath stri
 		summary.Warnings = append(summary.Warnings, fmt.Sprintf("openai poll: %v", oaiErr))
 	} else if oaiRes.Configured {
 		l.ApplyOpenAISpend(oaiRes.SpendUSD, nowUTC)
+	}
+
+	usageRes, usageErr := oaiClient.FetchCycleUsage(ctx, l.OpenAI.CurrentCycleStart, nowUTC)
+	summary.OpenAIUsage = usageRes
+	if usageErr != nil {
+		// Usage endpoint is optional (some restricted admin keys only allow billing/costs).
+		summary.Warnings = append(summary.Warnings, fmt.Sprintf("openai usage poll: %v", usageErr))
+	} else if usageRes.Configured {
+		l.ApplyOpenAIUsage(ledger.OpenAIUsageStats{
+			Requests:     usageRes.Requests,
+			InputTokens:  usageRes.InputTokens,
+			OutputTokens: usageRes.OutputTokens,
+		}, nowUTC)
 	}
 
 	// 2. Poll GCP billing export (BigQuery) if enabled; manual mode is a clean no-op.

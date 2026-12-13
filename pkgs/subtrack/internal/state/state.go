@@ -104,7 +104,7 @@ func LoadLedger(path string) (*ledger.Ledger, error) {
 }
 
 // LoadOrInitLedger loads ledger.json if present, otherwise initializes a fresh default ledger
-// anchored to cfg and now. It also aligns cycle start days with cfg.
+// anchored to cfg and now. It also aligns cycle start days and monthly grant tiers with cfg.
 func LoadOrInitLedger(path string, cfg config.Config, now time.Time) (*ledger.Ledger, bool, error) {
 	l, err := LoadLedger(path)
 	if err != nil {
@@ -112,14 +112,33 @@ func LoadOrInitLedger(path string, cfg config.Config, now time.Time) (*ledger.Le
 			return nil, false, err
 		}
 		l = ledger.NewDefault(now, cfg.OpenAICycleStartDay, cfg.GCPCycleStartDay, cfg.ColabCycleStartDay)
+		applyConfigToLedger(l, cfg)
+		l.AdvanceCycles(now)
 		return l, true, nil
 	}
 
-	l.OpenAI.CycleStartDay = cfg.OpenAICycleStartDay
-	l.GCP.CycleStartDay = cfg.GCPCycleStartDay
-	l.Colab.CycleStartDay = cfg.ColabCycleStartDay
+	applyConfigToLedger(l, cfg)
 	l.AdvanceCycles(now)
 	return l, false, nil
+}
+
+func applyConfigToLedger(l *ledger.Ledger, cfg config.Config) {
+	l.OpenAI.CycleStartDay = cfg.OpenAICycleStartDay
+	if cfg.OpenAIMonthlyGrantUSD > 0 {
+		l.OpenAI.MonthlyGrantUSD = cfg.OpenAIMonthlyGrantUSD
+	}
+	l.GCP.CycleStartDay = cfg.GCPCycleStartDay
+	if cfg.GCPMonthlyGrantUSD > 0 {
+		l.GCP.MonthlyGrantUSD = cfg.GCPMonthlyGrantUSD
+	}
+	l.Colab.CycleStartDay = cfg.ColabCycleStartDay
+	if cfg.ColabMonthlyGrantCCU > 0 {
+		l.Colab.MonthlyGrantCCU = cfg.ColabMonthlyGrantCCU
+	}
+	l.GoogleAICredits.CycleStartDay = cfg.GoogleAICycleStartDay
+	if cfg.GoogleAIMonthlyGrantCred > 0 {
+		l.GoogleAICredits.MonthlyGrantCredits = cfg.GoogleAIMonthlyGrantCred
+	}
 }
 
 // SaveAll persists both ledger.json and the freshly computed state.json atomically.
