@@ -82,6 +82,7 @@ local statusError: string? = nil
 local statusInfo: string? = nil
 local saving = false
 local discoveringBq = false
+local settingUpBq = false
 
 local function trim(s: string): string
   return (string.match(s, "^%s*(.-)%s*$") or "")
@@ -703,13 +704,31 @@ local function render()
         onSubmit = "onSaveClicked",
       }),
       ui.button({
-        label = discoveringBq and "…" or "Detect",
-        icon = "search",
+        text = discoveringBq and "…" or "Detect",
+        glyph = "refresh",
+        glyphSize = 11,
+        fontSize = 11,
+        height = 32,
         variant = "outline",
-        size = "sm",
-        disabled = discoveringBq,
-        tooltip = "Scan accessible GCP projects for gcp_billing_export_v1_* via OAuth",
+        contentAlign = "center",
+        enabled = (not discoveringBq) and (not settingUpBq),
+        tooltip = "Scan accessible GCP projects for an existing gcp_billing_export_v1_* table",
         onClick = "onDiscoverGcpBq",
+      }),
+    }))
+    table.insert(gcpCardChildren, ui.row({ gap = 6, align = "center" }, {
+      ui.button({
+        text = settingUpBq and "Provisioning BigQuery…" or "1-Click Setup BQ (Enable API + Dataset)",
+        glyph = "plus",
+        glyphSize = 11,
+        fontSize = 11,
+        height = 28,
+        flexGrow = 1,
+        variant = "outline",
+        contentAlign = "center",
+        enabled = (not settingUpBq) and (not discoveringBq),
+        tooltip = "Automatically enable bigquery.googleapis.com, create billing_export dataset, prefill table name, and open the 1-toggle GCP Billing Export page",
+        onClick = "onSetupGcpBq",
       }),
     }))
   end
@@ -1206,7 +1225,7 @@ function onGcpBqChanged(val)
 end
 
 function onDiscoverGcpBq()
-  if discoveringBq then
+  if discoveringBq or settingUpBq then
     return
   end
   discoveringBq = true
@@ -1228,11 +1247,49 @@ function onDiscoverGcpBq()
       local errMsg = (type(decoded) == "table" and type(decoded.error) == "string" and trim(decoded.error) ~= "")
         and trim(decoded.error)
         or ((res and type(res.stderr) == "string" and trim(res.stderr) ~= "") and trim(res.stderr)
-          or "No gcp_billing_export_v1_* table found — enable Billing Export via ↗ BQ Export.")
+          or "No gcp_billing_export_v1_* table found — click '1-Click Setup BQ' above.")
       statusError = errMsg
     end
     render()
   end, 25000)
+end
+
+function onSetupGcpBq()
+  if settingUpBq or discoveringBq then
+    return
+  end
+  settingUpBq = true
+  statusError = nil
+  statusInfo = "Enabling BigQuery API & creating billing_export dataset on GCP..."
+  render()
+
+  noctalia.runAsync("subtrack setup-gcp-bq --open --json", function(res)
+    settingUpBq = false
+    local raw = (res and type(res.stdout) == "string") and trim(res.stdout) or ""
+    local decoded = raw ~= "" and noctalia.json.decode(raw) or nil
+    if type(decoded) == "table" and decoded.ok == true then
+      local expected = type(decoded.expected_table) == "string" and trim(decoded.expected_table) or ""
+      if expected ~= "" then
+        gcpBqTable = expected
+        formRev = formRev + 1
+      end
+      statusError = nil
+      if decoded.already_configured == true then
+        statusInfo = "Already configured! Detected: " .. expected
+      else
+        local ds = type(decoded.dataset_id) == "string" and trim(decoded.dataset_id) or "billing_export"
+        statusInfo = "BigQuery API & dataset '" .. ds .. "' ready! Select '" .. ds .. "' in the opened GCP page -> Save, then Save & Sync here."
+      end
+    else
+      statusInfo = nil
+      local errMsg = (type(decoded) == "table" and type(decoded.error) == "string" and trim(decoded.error) ~= "")
+        and trim(decoded.error)
+        or ((res and type(res.stderr) == "string" and trim(res.stderr) ~= "") and trim(res.stderr)
+          or "BigQuery setup failed — check GCP sign-in above.")
+      statusError = errMsg
+    end
+    render()
+  end, 50000)
 end
 
 function onTerminalCmdChanged(val)
@@ -1343,6 +1400,7 @@ function onOpen(_context)
   showApiKey = false
   saving = false
   discoveringBq = false
+  settingUpBq = false
   statusError = nil
   statusInfo = nil
   lastAuthSignature = ""

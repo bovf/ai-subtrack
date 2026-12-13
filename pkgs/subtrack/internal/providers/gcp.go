@@ -20,13 +20,15 @@ var validBQTableRe = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_]+\.[A-Za-z
 // GCPClient reads GCP billing spend & promotional credit drawdowns via BigQuery export
 // (OAuth REST via GCP_ACCESS_TOKEN / Google ADC / gcloud, or `bq` CLI) with manual fallback.
 type GCPClient struct {
-	Mode           string // "manual" or "bigquery"
-	BQTable        string
-	CachedBQTable  string // previously auto-discovered table (re-discovered if 404)
-	HTTPClient     *http.Client
-	BQBaseURL      string // defaults to https://bigquery.googleapis.com
-	CRMBaseURL     string // defaults to https://cloudresourcemanager.googleapis.com
-	GoogleTokenURL string // defaults to https://oauth2.googleapis.com/token
+	Mode                string // "manual" or "bigquery"
+	BQTable             string
+	CachedBQTable       string // previously auto-discovered table (re-discovered if 404)
+	HTTPClient          *http.Client
+	BQBaseURL           string // defaults to https://bigquery.googleapis.com
+	CRMBaseURL          string // defaults to https://cloudresourcemanager.googleapis.com
+	BillingBaseURL      string // defaults to https://cloudbilling.googleapis.com
+	ServiceUsageBaseURL string // defaults to https://serviceusage.googleapis.com
+	GoogleTokenURL      string // defaults to https://oauth2.googleapis.com/token
 }
 
 // GCPSpendResult describes the outcome of polling GCP monthly billing spend & credits.
@@ -50,6 +52,19 @@ type GCPDiscoveryResult struct {
 	ProjectsScanned int      `json:"projects_scanned"`
 }
 
+// GCPBQSetupResult reports the outcome of 1-click BigQuery Billing Export provisioning.
+type GCPBQSetupResult struct {
+	ProjectID         string `json:"project_id"`
+	BillingAccountID  string `json:"billing_account_id"`
+	DatasetID         string `json:"dataset_id"`
+	ExpectedTable     string `json:"expected_table"`
+	ConsoleURL        string `json:"console_url"`
+	AlreadyConfigured bool   `json:"already_configured"`
+	EnabledAPI        bool   `json:"enabled_api"`
+	CreatedDataset    bool   `json:"created_dataset"`
+	LinkedBilling     bool   `json:"linked_billing"`
+}
+
 // NewGCPClient creates a GCP billing reader.
 func NewGCPClient(mode, bqTable string) *GCPClient {
 	m := strings.ToLower(strings.TrimSpace(mode))
@@ -57,12 +72,14 @@ func NewGCPClient(mode, bqTable string) *GCPClient {
 		m = "manual"
 	}
 	return &GCPClient{
-		Mode:           m,
-		BQTable:        strings.TrimSpace(bqTable),
-		HTTPClient:     &http.Client{Timeout: 25 * time.Second},
-		BQBaseURL:      "https://bigquery.googleapis.com",
-		CRMBaseURL:     "https://cloudresourcemanager.googleapis.com",
-		GoogleTokenURL: defaultGoogleTokenURL,
+		Mode:                m,
+		BQTable:             strings.TrimSpace(bqTable),
+		HTTPClient:          &http.Client{Timeout: 25 * time.Second},
+		BQBaseURL:           "https://bigquery.googleapis.com",
+		CRMBaseURL:          "https://cloudresourcemanager.googleapis.com",
+		BillingBaseURL:      "https://cloudbilling.googleapis.com",
+		ServiceUsageBaseURL: "https://serviceusage.googleapis.com",
+		GoogleTokenURL:      defaultGoogleTokenURL,
 	}
 }
 
@@ -163,6 +180,15 @@ func (c *GCPClient) FetchMonthlySpend(ctx context.Context, now time.Time) (GCPSp
 			}
 		}
 		if err != nil {
+			if strings.Contains(err.Error(), "HTTP 404") {
+				return GCPSpendResult{
+					Mode:       "bigquery",
+					Configured: false,
+					MonthKey:   monthKey,
+					Table:      table,
+					Fallback:   fmt.Sprintf("waiting for Google Cloud's first billing export flush to create %s", table),
+				}, nil
+			}
 			return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey, Table: table}, err
 		}
 		res := buildGCPResult(monthKey, gross, creditsRaw)
@@ -480,4 +506,265 @@ func DiscoverGCPBillingTable(ctx context.Context, httpClient *http.Client, acces
 		return ""
 	}
 	return res.Table
+}
+
+// SetupBigQueryExport automates everything Google Cloud exposes via REST for BigQuery
+// Billing Export: detects the active project and open billing account, links billing if
+// needed, enables bigquery.googleapis.com, creates the BigQuery dataset (default
+// "billing_export"), computes the exact expected export table name, and builds the direct
+// Cloud Console deep-link for the single manual Export toggle.
+func (c *GCPClient) SetupBigQueryExport(ctx context.Context, accessToken, projectID, datasetID string) (GCPBQSetupResult, error) {
+	if strings.TrimSpace(accessToken) == "" {
+		return GCPBQSetupResult{}, fmt.Errorf("missing Google OAuth access token (run 'subtrack login gcp')")
+	}
+	httpClient := c.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	bqBase := strings.TrimRight(c.BQBaseURL, "/")
+	if bqBase == "" {
+		bqBase = "https://bigquery.googleapis.com"
+	}
+	crmBase := strings.TrimRight(c.CRMBaseURL, "/")
+	if crmBase == "" {
+		crmBase = "https://cloudresourcemanager.googleapis.com"
+	}
+	billingBase := strings.TrimRight(c.BillingBaseURL, "/")
+	if billingBase == "" {
+		billingBase = "https://cloudbilling.googleapis.com"
+	}
+	suBase := strings.TrimRight(c.ServiceUsageBaseURL, "/")
+	if suBase == "" {
+		suBase = "https://serviceusage.googleapis.com"
+	}
+
+	datasetID = strings.TrimSpace(datasetID)
+	if datasetID == "" {
+		datasetID = "billing_export"
+	}
+	projectID = strings.TrimSpace(projectID)
+
+	// 1. If a billing export table already exists, return it immediately.
+	if disc, err := c.DiscoverBillingTable(ctx, accessToken); err == nil && disc.Table != "" {
+		parts := strings.SplitN(disc.Table, ".", 3)
+		res := GCPBQSetupResult{
+			ExpectedTable:     disc.Table,
+			AlreadyConfigured: true,
+		}
+		if len(parts) == 3 {
+			res.ProjectID = parts[0]
+			res.DatasetID = parts[1]
+		}
+		return res, nil
+	}
+
+	// 2. Discover active projects and open billing accounts.
+	var projects []string
+	if projectID != "" {
+		projects = []string{projectID}
+	} else {
+		crmBody, ok := gcpGET(ctx, httpClient, crmBase+"/v1/projects?pageSize=30", accessToken)
+		if !ok {
+			return GCPBQSetupResult{}, fmt.Errorf("unable to list GCP projects via Cloud Resource Manager")
+		}
+		var crmResp struct {
+			Projects []struct {
+				ProjectID      string `json:"projectId"`
+				LifecycleState string `json:"lifecycleState"`
+			} `json:"projects"`
+		}
+		if err := json.Unmarshal(crmBody, &crmResp); err != nil {
+			return GCPBQSetupResult{}, fmt.Errorf("decode GCP projects: %w", err)
+		}
+		for _, p := range crmResp.Projects {
+			if p.ProjectID != "" && (p.LifecycleState == "" || p.LifecycleState == "ACTIVE") {
+				projects = append(projects, p.ProjectID)
+			}
+		}
+	}
+	if len(projects) == 0 {
+		return GCPBQSetupResult{}, fmt.Errorf("no active GCP projects found for this Google account")
+	}
+
+	openBillingAccount := ""
+	if baBody, ok := gcpGET(ctx, httpClient, billingBase+"/v1/billingAccounts", accessToken); ok {
+		var baResp struct {
+			BillingAccounts []struct {
+				Name string `json:"name"`
+				Open bool   `json:"open"`
+			} `json:"billingAccounts"`
+		}
+		if json.Unmarshal(baBody, &baResp) == nil {
+			for _, ba := range baResp.BillingAccounts {
+				if ba.Open && ba.Name != "" {
+					openBillingAccount = strings.TrimPrefix(ba.Name, "billingAccounts/")
+					break
+				}
+			}
+			if openBillingAccount == "" && len(baResp.BillingAccounts) > 0 {
+				openBillingAccount = strings.TrimPrefix(baResp.BillingAccounts[0].Name, "billingAccounts/")
+			}
+		}
+	}
+
+	selectedProject := projects[0]
+	billingID := ""
+	billingLinked := false
+
+	for _, pid := range projects {
+		biBody, ok := gcpGET(ctx, httpClient, fmt.Sprintf("%s/v1/projects/%s/billingInfo", billingBase, pid), accessToken)
+		if !ok {
+			continue
+		}
+		var bi struct {
+			BillingAccountName string `json:"billingAccountName"`
+			BillingEnabled     bool   `json:"billingEnabled"`
+		}
+		if json.Unmarshal(biBody, &bi) == nil && bi.BillingEnabled && bi.BillingAccountName != "" {
+			selectedProject = pid
+			billingID = strings.TrimPrefix(bi.BillingAccountName, "billingAccounts/")
+			break
+		}
+	}
+
+	if billingID == "" && openBillingAccount != "" {
+		// Link the selected project to the open billing account so BigQuery export can target it.
+		payload, _ := json.Marshal(map[string]any{
+			"billingAccountName": "billingAccounts/" + openBillingAccount,
+		})
+		if _, status, err := gcpJSONReq(ctx, httpClient, http.MethodPut,
+			fmt.Sprintf("%s/v1/projects/%s/billingInfo", billingBase, selectedProject), accessToken, payload); err == nil && status >= 200 && status < 300 {
+			billingID = openBillingAccount
+			billingLinked = true
+		} else {
+			billingID = openBillingAccount
+		}
+	}
+
+	// 3. Ensure bigquery.googleapis.com is enabled on selectedProject.
+	enabledAPI := false
+	needEnable := true
+	if suBody, ok := gcpGET(ctx, httpClient,
+		fmt.Sprintf("%s/v1/projects/%s/services/bigquery.googleapis.com", suBase, selectedProject), accessToken); ok {
+		var suResp struct {
+			State string `json:"state"`
+		}
+		if json.Unmarshal(suBody, &suResp) == nil && strings.EqualFold(suResp.State, "ENABLED") {
+			needEnable = false
+		}
+	}
+	if needEnable {
+		opBody, status, err := gcpJSONReq(ctx, httpClient, http.MethodPost,
+			fmt.Sprintf("%s/v1/projects/%s/services/bigquery.googleapis.com:enable", suBase, selectedProject), accessToken, []byte(`{}`))
+		if err != nil || status < 200 || status >= 300 {
+			return GCPBQSetupResult{}, fmt.Errorf("enable bigquery.googleapis.com on %s failed (HTTP %d): %s",
+				selectedProject, status, strings.TrimSpace(string(opBody)))
+		}
+		var op struct {
+			Name string `json:"name"`
+			Done bool   `json:"done"`
+		}
+		if json.Unmarshal(opBody, &op) == nil && !op.Done && op.Name != "" {
+			// Poll LRO until BigQuery API finishes activating (usually 2-5 seconds).
+			deadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(deadline) {
+				select {
+				case <-ctx.Done():
+					return GCPBQSetupResult{}, ctx.Err()
+				case <-time.After(1 * time.Second):
+				}
+				pollBody, ok := gcpGET(ctx, httpClient, fmt.Sprintf("%s/v1/%s", suBase, strings.TrimPrefix(op.Name, "/")), accessToken)
+				if !ok {
+					continue
+				}
+				var pollOp struct {
+					Done bool `json:"done"`
+				}
+				if json.Unmarshal(pollBody, &pollOp) == nil && pollOp.Done {
+					break
+				}
+			}
+		}
+		enabledAPI = true
+	}
+
+	// 4. Create the BigQuery dataset (idempotent on 409 Already Exists).
+	createdDataset := false
+	dsPayload, _ := json.Marshal(map[string]any{
+		"datasetReference": map[string]string{
+			"projectId": selectedProject,
+			"datasetId": datasetID,
+		},
+		"location":    "US",
+		"description": "Cloud Billing export dataset provisioned by ai-subtrack",
+	})
+	// Retry dataset creation briefly right after enabling bigquery.googleapis.com for IAM/service propagation.
+	var lastDSBody []byte
+	var lastDSStatus int
+	var lastDSErr error
+	maxAttempts := 1
+	if enabledAPI {
+		maxAttempts = 4
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return GCPBQSetupResult{}, ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+		}
+		lastDSBody, lastDSStatus, lastDSErr = gcpJSONReq(ctx, httpClient, http.MethodPost,
+			fmt.Sprintf("%s/bigquery/v2/projects/%s/datasets", bqBase, selectedProject), accessToken, dsPayload)
+		if lastDSErr == nil && (lastDSStatus >= 200 && lastDSStatus < 300) {
+			createdDataset = true
+			break
+		}
+		if lastDSErr == nil && lastDSStatus == http.StatusConflict {
+			// Dataset already exists — reuse cleanly.
+			break
+		}
+	}
+	if lastDSErr != nil || (lastDSStatus != http.StatusConflict && (lastDSStatus < 200 || lastDSStatus >= 300)) {
+		return GCPBQSetupResult{}, fmt.Errorf("create BigQuery dataset %s.%s failed (HTTP %d): %s",
+			selectedProject, datasetID, lastDSStatus, strings.TrimSpace(string(lastDSBody)))
+	}
+
+	expectedTable := ""
+	consoleURL := fmt.Sprintf("https://console.cloud.google.com/billing/export/bigquery?project=%s", selectedProject)
+	if billingID != "" {
+		tableSuffix := strings.ReplaceAll(billingID, "-", "_")
+		expectedTable = fmt.Sprintf("%s.%s.gcp_billing_export_v1_%s", selectedProject, datasetID, tableSuffix)
+		consoleURL = fmt.Sprintf("https://console.cloud.google.com/billing/%s/export/bigquery?project=%s", billingID, selectedProject)
+	}
+
+	return GCPBQSetupResult{
+		ProjectID:        selectedProject,
+		BillingAccountID: billingID,
+		DatasetID:        datasetID,
+		ExpectedTable:    expectedTable,
+		ConsoleURL:       consoleURL,
+		EnabledAPI:       enabledAPI,
+		CreatedDataset:   createdDataset,
+		LinkedBilling:    billingLinked,
+	}, nil
+}
+
+func gcpJSONReq(ctx context.Context, httpClient *http.Client, method, endpoint, accessToken string, payload []byte) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, resp.StatusCode, readErr
+	}
+	return body, resp.StatusCode, nil
 }

@@ -121,6 +121,8 @@ func run(args []string) error {
 		return runAuthStatus(stateDir, jsonOut)
 	case "discover-gcp":
 		return runDiscoverGCP(rest[1:], jsonOut)
+	case "setup-gcp-bq":
+		return runSetupGCPBQ(cfg, rest[1:], jsonOut)
 	case "init-config":
 		return runInitConfig(configPath)
 	case "help":
@@ -832,6 +834,102 @@ func runDiscoverGCP(args []string, globalJSON bool) error {
 	return nil
 }
 
+func runSetupGCPBQ(cfg config.Config, args []string, globalJSON bool) error {
+	fs := flag.NewFlagSet("setup-gcp-bq", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		projectID string
+		datasetID string
+		openPage  bool
+		asJSON    bool
+	)
+	fs.StringVar(&projectID, "project", "", "GCP project ID (default: auto-detect active billing-linked project)")
+	fs.StringVar(&datasetID, "dataset", "billing_export", "BigQuery dataset ID to create/use")
+	fs.BoolVar(&openPage, "open", false, "open the exact GCP Billing Export page in $BROWSER")
+	fs.BoolVar(&asJSON, "json", globalJSON, "print JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	emitErr := func(errMsg string) error {
+		if asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(map[string]any{
+				"ok":    false,
+				"error": errMsg,
+			})
+			os.Exit(1)
+		}
+		return errors.New(errMsg)
+	}
+
+	token, _, tokErr := providers.ResolveGoogleAccessToken(ctx, nil, "", "gcp", "GCP_ACCESS_TOKEN")
+	if tokErr != nil {
+		return emitErr(tokErr.Error())
+	}
+	if token == "" {
+		return emitErr("not signed in to GCP — click Sign in next to Google Cloud (GCP) above first")
+	}
+
+	client := providers.NewGCPClient("bigquery", "")
+	res, err := client.SetupBigQueryExport(ctx, token, projectID, datasetID)
+	if err != nil {
+		return emitErr(err.Error())
+	}
+
+	opened := false
+	if openPage && !res.AlreadyConfigured && res.ConsoleURL != "" {
+		if oErr := tui.OpenBrowserURL(cfg.BrowserCmd, res.ConsoleURL); oErr == nil {
+			opened = true
+		}
+	}
+
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"ok":                 true,
+			"project_id":         res.ProjectID,
+			"billing_account_id": res.BillingAccountID,
+			"dataset_id":         res.DatasetID,
+			"expected_table":     res.ExpectedTable,
+			"console_url":        res.ConsoleURL,
+			"already_configured": res.AlreadyConfigured,
+			"enabled_api":        res.EnabledAPI,
+			"created_dataset":    res.CreatedDataset,
+			"linked_billing":     res.LinkedBilling,
+			"opened_browser":     opened,
+		})
+		return nil
+	}
+
+	if res.AlreadyConfigured {
+		fmt.Printf("Already configured! Found export table: %s\n", res.ExpectedTable)
+		return nil
+	}
+	fmt.Printf("GCP BigQuery Export provisioned on project %s (dataset: %s):\n", res.ProjectID, res.DatasetID)
+	if res.EnabledAPI {
+		fmt.Println("  [x] Enabled bigquery.googleapis.com")
+	} else {
+		fmt.Println("  [x] bigquery.googleapis.com already enabled")
+	}
+	if res.CreatedDataset {
+		fmt.Printf("  [x] Created BigQuery dataset %s.%s\n", res.ProjectID, res.DatasetID)
+	} else {
+		fmt.Printf("  [x] Reused existing BigQuery dataset %s.%s\n", res.ProjectID, res.DatasetID)
+	}
+	if res.ExpectedTable != "" {
+		fmt.Printf("  [i] Expected export table: %s\n", res.ExpectedTable)
+	}
+	fmt.Printf("  [!] Final step (1 toggle in Google Cloud Console): %s\n", res.ConsoleURL)
+	fmt.Printf("      Click 'Edit settings' under Standard usage cost -> select '%s' -> Save.\n", res.DatasetID)
+	return nil
+}
+
 func runInitConfig(configPath string) error {
 	path := configPath
 	if path == "" {
@@ -966,6 +1064,7 @@ Usage:
   subtrack logout <colab|gcp|codex>                    Remove saved SubTrack OAuth credentials
   subtrack auth-status                                 Show Codex, Google AI, Colab & GCP auth status
   subtrack discover-gcp [--json]                       Auto-discover GCP BigQuery billing export table via OAuth
+  subtrack setup-gcp-bq [--open]                       1-click enable BigQuery API + create billing_export dataset
   subtrack init-config                                 Write starter ~/.config/subtrack/config.toml
 
 Flags:

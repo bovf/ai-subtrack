@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -615,5 +616,92 @@ func TestGCPBigQueryAutoDiscoveryAndCachedRetry(t *testing.T) {
 	}
 	if !retryRes.Discovered || retryRes.Table != wantTable || retryRes.SpendUSD != 14.25 {
 		t.Fatalf("expected stale cache recovery to %q ($14.25), got %+v", wantTable, retryRes)
+	}
+}
+
+func TestGCPSetupBigQueryExportEndToEnd(t *testing.T) {
+	now := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	apiEnabled := false
+	datasetCreated := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ya29.bq-setup" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/bigquery/v2/projects":
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+			_, _ = w.Write([]byte(`{"projects":[{"projectId":"gen-lang-123","lifecycleState":"ACTIVE"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/billingAccounts":
+			_, _ = w.Write([]byte(`{"billingAccounts":[{"name":"billingAccounts/012345-ABCDEF-678901","open":true}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/gen-lang-123/billingInfo":
+			_, _ = w.Write([]byte(`{"projectId":"gen-lang-123","billingAccountName":"billingAccounts/012345-ABCDEF-678901","billingEnabled":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/gen-lang-123/services/bigquery.googleapis.com":
+			if apiEnabled {
+				_, _ = w.Write([]byte(`{"state":"ENABLED"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"state":"DISABLED"}`))
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects/gen-lang-123/services/bigquery.googleapis.com:enable":
+			apiEnabled = true
+			_, _ = w.Write([]byte(`{"name":"operations/enable-bq-1","done":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/gen-lang-123/datasets":
+			if !apiEnabled {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			datasetCreated = true
+			_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"gen-lang-123","datasetId":"billing_export"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/bigquery/v2/projects/gen-lang-123/datasets":
+			if !apiEnabled {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"datasets":[{"datasetReference":{"datasetId":"billing_export"}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/bigquery/v2/projects/gen-lang-123/datasets/billing_export/tables":
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/gen-lang-123/queries":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"Not found: Table gen-lang-123:billing_export.gcp_billing_export_v1_012345_ABCDEF_678901"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GCP_ACCESS_TOKEN", "ya29.bq-setup")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+
+	client := providers.NewGCPClient("bigquery", "")
+	client.HTTPClient = srv.Client()
+	client.BQBaseURL = srv.URL
+	client.CRMBaseURL = srv.URL
+	client.BillingBaseURL = srv.URL
+	client.ServiceUsageBaseURL = srv.URL
+
+	setupRes, err := client.SetupBigQueryExport(context.Background(), "ya29.bq-setup", "", "")
+	if err != nil {
+		t.Fatalf("SetupBigQueryExport failed: %v", err)
+	}
+	wantTable := "gen-lang-123.billing_export.gcp_billing_export_v1_012345_ABCDEF_678901"
+	wantURL := "https://console.cloud.google.com/billing/012345-ABCDEF-678901/export/bigquery?project=gen-lang-123"
+	if !apiEnabled || !datasetCreated || !setupRes.EnabledAPI || !setupRes.CreatedDataset {
+		t.Fatalf("expected API enabled and dataset created, got %+v", setupRes)
+	}
+	if setupRes.ExpectedTable != wantTable || setupRes.ConsoleURL != wantURL {
+		t.Fatalf("unexpected setup targets: table=%q url=%q", setupRes.ExpectedTable, setupRes.ConsoleURL)
+	}
+
+	// Polling before Google's first export flush creates the table must degrade gracefully (no error).
+	client.BQTable = setupRes.ExpectedTable
+	spendRes, err := client.FetchMonthlySpend(context.Background(), now)
+	if err != nil {
+		t.Fatalf("expected graceful pending wait on 404 table, got error: %v", err)
+	}
+	if spendRes.Configured || !strings.Contains(spendRes.Fallback, "waiting for Google Cloud") {
+		t.Fatalf("expected pending flush fallback, got %+v", spendRes)
 	}
 }
