@@ -1,0 +1,10 @@
+[Unit]
+Description=AI SubTrack One-Shot Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.nix-profile/bin/subtrackd --once
+NoNewPrivileges=true
+PrivateTmp=true

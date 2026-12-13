@@ -1,0 +1,17 @@
+# Direnv local state
+.direnv/
+
+# Nix build symlinks
+result
+result-*
+
+# Compiled binaries and build artifacts
+bin/
+*.test
+*.out
+coverage.txt
+
+# Editor / OS artifacts
+.DS_Store
+*.swp
+*~

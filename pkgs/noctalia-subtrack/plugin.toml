@@ -1,0 +1,23 @@
+id = "local/noctalia-subtrack"
+name = "AI SubTrack"
+version = "1.0.0"
+plugin_api = 3
+author = "local"
+license = "MIT"
+dependencies = []
+tags = ["ai", "billing", "utility"]
+icon = "currency-dollar"
+description = "Track monthly AI subscription credits, burn pace, and FIFO expiration windows for ChatGPT Pro and Google AI Ultra."
+
+[[widget]]
+id = "bar"
+entry = "widget.luau"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 340
+height = 480
+placement = "attached"
+position = "auto"
+open_near_click = true

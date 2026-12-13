@@ -1,0 +1,16 @@
+[Unit]
+Description=AI SubTrack Credit Ledger Poller Daemon
+Documentation=https://github.com/local/ai-subtrack
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.nix-profile/bin/subtrackd --interval 15m
+Restart=on-failure
+RestartSec=30s
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

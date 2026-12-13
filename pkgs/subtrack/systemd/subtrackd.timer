@@ -1,0 +1,11 @@
+[Unit]
+Description=Run AI SubTrack periodic sync every 15 minutes
+
+[Timer]
+OnBootSec=1m
+OnUnitActiveSec=15m
+Persistent=true
+Unit=subtrackd-sync.service
+
+[Install]
+WantedBy=timers.target

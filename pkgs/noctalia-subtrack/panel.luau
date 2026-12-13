@@ -1,0 +1,659 @@
+--!nonstrict
+-- AI SubTrack Popout Panel (Noctalia Shell Plugin API v3)
+-- 340px declarative dark-surface panel displaying OpenAI Pro burn-pace card,
+-- Google AI Ultra stacked micro-bars, conditional claim drawer, and footer actions.
+
+local STATE_PATH = "~/.local/state/subtrack/state.json"
+local CONFIG_PATH = "~/.config/subtrack/config.toml"
+local POLL_MS = 10000
+local STALE_AFTER_SEC = 45 * 60
+
+-- Noctalia flat dark-surface palette
+local CARD_BG = "#1E1E24"
+local BORDER = "#2E2E34"
+local EMERALD = "#30D158"
+local BLUE = "#0A84FF"
+local AMBER = "#FF9F0A"
+local AMBER_BG = "#2B2214"
+local TEXT_PRIMARY = "#F2F2F7"
+local TEXT_MUTED = "#9A9AA6"
+local WHITE = "#FFFFFF"
+
+local MONTHS = {
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+}
+
+local currentState: any = nil
+local lastError: string? = nil
+local busyMessage: string? = nil
+
+local function safeNum(v: any, fallback: number): number
+  if type(v) == "number" and v == v then
+    return v
+  end
+  return fallback
+end
+
+local function safeStr(v: any, fallback: string): string
+  if type(v) == "string" then
+    return v
+  end
+  return fallback
+end
+
+local function safeTable(v: any): any
+  if type(v) == "table" then
+    return v
+  end
+  return nil
+end
+
+local function clamp(v: number, lo: number, hi: number): number
+  if v < lo then
+    return lo
+  end
+  if v > hi then
+    return hi
+  end
+  return v
+end
+
+local function parseIso8601Utc(ts: any): number?
+  if type(ts) ~= "string" then
+    return nil
+  end
+  local y, m, d, hh, mm, ss = string.match(ts, "^(%d%d%d%d)%-(%d%d)%-(%d%d)[Tt](%d%d):(%d%d):(%d%d)")
+  if not y then
+    return nil
+  end
+  local yr = tonumber(y)
+  local mo = tonumber(m)
+  local dy = tonumber(d)
+  local hr = tonumber(hh)
+  local mn = tonumber(mm)
+  local sc = tonumber(ss)
+  if not (yr and mo and dy and hr and mn and sc) then
+    return nil
+  end
+
+  local okLocal, asLocal = pcall(os.time, {
+    year = yr,
+    month = mo,
+    day = dy,
+    hour = hr,
+    min = mn,
+    sec = sc,
+  })
+  if not okLocal or type(asLocal) ~= "number" then
+    return nil
+  end
+
+  local now = os.time()
+  local utcNow = os.date("!*t", now)
+  if type(utcNow) == "table" then
+    local okOffset, utcAsLocal = pcall(os.time, utcNow :: any)
+    if okOffset and type(utcAsLocal) == "number" then
+      return asLocal + (now - utcAsLocal)
+    end
+  end
+  return asLocal
+end
+
+local function formatMonthYear(ts: any): string
+  if type(ts) ~= "string" then
+    return "—"
+  end
+  local y, m = string.match(ts, "^(%d%d%d%d)%-(%d%d)")
+  if not y or not m then
+    return "—"
+  end
+  local moIdx = tonumber(m) or 0
+  local mon = MONTHS[moIdx] or m
+  return mon .. " " .. y
+end
+
+local function ageSeconds(updatedAt: any): number?
+  local epoch = parseIso8601Utc(updatedAt)
+  if not epoch then
+    return nil
+  end
+  local diff = os.time() - epoch
+  if diff < 0 then
+    diff = 0
+  end
+  return diff
+end
+
+local function formatSyncedBadge(secs: number?): (string, boolean)
+  if not secs then
+    return "Not synced", true
+  end
+  local stale = secs > STALE_AFTER_SEC
+  if secs < 60 then
+    return "Synced just now", false
+  end
+  if secs < 3600 then
+    return string.format("Synced %dm ago", math.floor(secs / 60)), stale
+  end
+  if secs < 86400 then
+    return string.format("Synced %dh ago", math.floor(secs / 3600)), true
+  end
+  return string.format("Synced %dd ago", math.floor(secs / 86400)), true
+end
+
+local function formatCommaInt(n: number): string
+  local rounded = math.floor(math.max(0, n) + 0.5)
+  local s = tostring(rounded)
+  local out = s
+  while true do
+    local nextStr, k = string.gsub(out, "^(%d+)(%d%d%d)", "%1,%2")
+    out = nextStr
+    if k == 0 then
+      break
+    end
+  end
+  return out
+end
+
+local function readTerminalCmd(): string?
+  local content = noctalia.readFile(CONFIG_PATH)
+  if type(content) ~= "string" then
+    return nil
+  end
+  for line in string.gmatch(content, "[^\r\n]+") do
+    local trimmed = string.match(line, "^%s*(.-)%s*$") or ""
+    if string.sub(trimmed, 1, 1) ~= "#" then
+      local val = string.match(trimmed, '^terminal_cmd%s*=%s*"([^"]+)"')
+      if not val then
+        val = string.match(trimmed, "^terminal_cmd%s*=%s*'([^']+)'")
+      end
+      if val and val ~= "" then
+        return val
+      end
+    end
+  end
+  return nil
+end
+
+local function bumpSharedRevision()
+  local rev = safeNum(noctalia.state.get("subtrack.rev"), 0)
+  noctalia.state.set("subtrack.rev", rev + 1)
+end
+
+local function loadState()
+  local content, readErr = noctalia.readFile(STATE_PATH)
+  if type(content) ~= "string" or content == "" then
+    currentState = nil
+    lastError = readErr or "state.json not found"
+    return
+  end
+
+  local decoded, decErr = noctalia.json.decode(content)
+  if type(decoded) ~= "table" then
+    currentState = nil
+    lastError = decErr or "invalid JSON in state.json"
+    return
+  end
+
+  currentState = decoded
+  lastError = nil
+end
+
+-- Renders a 6px emerald progress bar with a crisp 2px vertical white Pace Target tick marker.
+local function buildPaceProgressBar(usedRatio: number, paceRatio: number)
+  local used = clamp(usedRatio, 0, 1)
+  local pace = clamp(paceRatio, 0, 1)
+  local segments: { any } = {}
+
+  local function pushSeg(weight: number, fill: string, leftCap: boolean, rightCap: boolean)
+    if weight <= 0.002 then
+      return
+    end
+    local r = (leftCap and rightCap) and 3 or 0
+    table.insert(segments, ui.box({
+      flexGrow = weight,
+      height = 6,
+      fill = fill,
+      radius = r,
+    }))
+  end
+
+  local tick = ui.box({
+    width = 2,
+    height = 10,
+    fill = WHITE,
+    radius = 1,
+  })
+
+  if used <= pace then
+    pushSeg(used, EMERALD, true, false)
+    pushSeg(pace - used, BORDER, used <= 0.002, false)
+    table.insert(segments, tick)
+    pushSeg(1 - pace, BORDER, false, true)
+  else
+    pushSeg(pace, EMERALD, true, false)
+    table.insert(segments, tick)
+    pushSeg(used - pace, EMERALD, false, false)
+    pushSeg(1 - used, BORDER, false, true)
+  end
+
+  return ui.row({
+    height = 10,
+    align = "center",
+  }, segments)
+end
+
+local function firstAlert(): any
+  local alerts = safeTable(currentState and currentState.alerts)
+  if alerts and #alerts > 0 then
+    return safeTable(alerts[1])
+  end
+  return nil
+end
+
+local function renderHeader(syncText: string, stale: boolean)
+  local dotColor = stale and AMBER or EMERALD
+  return ui.row({ justify = "space_between", align = "center", gap = 6 }, {
+    ui.label({
+      text = "AI SUBSCRIPTIONS",
+      fontSize = 11,
+      fontWeight = "bold",
+      color = TEXT_MUTED,
+    }),
+    ui.row({ gap = 6, align = "center" }, {
+      ui.row({
+        fill = "#25252D",
+        border = BORDER,
+        borderWidth = 1,
+        radius = 6,
+        paddingH = 6,
+        paddingV = 2,
+        gap = 4,
+        align = "center",
+      }, {
+        ui.label({ text = "●", fontSize = 9, color = dotColor }),
+        ui.label({ text = syncText, fontSize = 10, color = stale and AMBER or TEXT_MUTED }),
+      }),
+      ui.button({
+        text = "↻",
+        variant = "outline",
+        width = 26,
+        height = 24,
+        fontSize = 12,
+        tooltip = "Run subtrack sync",
+        onClick = "onRefreshClicked",
+      }),
+    }),
+  })
+end
+
+local function renderOpenAICard(oai: any)
+  local remaining = safeNum(oai.remaining, 0)
+  local total = math.max(0.01, safeNum(oai.total, 100))
+  local usedPct = clamp(safeNum(oai.used_pct, 0), 0, 100)
+  local paceTarget = safeNum(oai.pace_target_usd, 0)
+  local dailyTarget = safeNum(oai.daily_target_usd, 0)
+  local daysLeft = math.max(0, math.floor(safeNum(oai.days_left, 0)))
+  local status = safeStr(oai.status, "OK")
+
+  local warnBadge = (status == "UNDER_BURNING" or status == "CLAIM_PENDING" or daysLeft <= 7)
+  local badgeColor = warnBadge and AMBER or TEXT_MUTED
+  local badgeBg = warnBadge and AMBER_BG or "#25252D"
+  local badgeBorder = warnBadge and AMBER or BORDER
+
+  return ui.column({
+    fill = CARD_BG,
+    border = BORDER,
+    borderWidth = 1,
+    radius = 8,
+    padding = 12,
+    gap = 8,
+    align = "stretch",
+  }, {
+    ui.row({ justify = "space_between", align = "center", gap = 6 }, {
+      ui.label({
+        text = "OpenAI Pro ($100/mo)",
+        fontSize = 13,
+        fontWeight = "semibold",
+        color = TEXT_PRIMARY,
+      }),
+      ui.row({
+        fill = badgeBg,
+        border = badgeBorder,
+        borderWidth = 1,
+        radius = 6,
+        paddingH = 6,
+        paddingV = 2,
+        align = "center",
+      }, {
+        ui.label({
+          text = string.format("Resets %dd · HARD", daysLeft),
+          fontSize = 10,
+          fontWeight = "semibold",
+          color = badgeColor,
+        }),
+      }),
+    }),
+    buildPaceProgressBar(usedPct / 100, paceTarget / total),
+    ui.row({ justify = "space_between", align = "center" }, {
+      ui.label({
+        text = string.format("$%.2f left", remaining),
+        fontSize = 12,
+        fontWeight = "semibold",
+        color = TEXT_PRIMARY,
+      }),
+      ui.label({
+        text = string.format("$%.2f/day target", dailyTarget),
+        fontSize = 11,
+        fontWeight = "medium",
+        color = status == "UNDER_BURNING" and AMBER or TEXT_MUTED,
+      }),
+    }),
+  })
+end
+
+local function renderGoogleUltraCard(gcp: any, colab: any)
+  local gcpRem = safeNum(gcp.remaining, 0)
+  local gcpTotal = math.max(0.01, safeNum(gcp.total, 40))
+  local gcpRemPct = clamp((gcpRem / gcpTotal) * 100, 0, 100)
+  local gcpExp = formatMonthYear(gcp.next_expiry_at)
+
+  local ccuRem = safeNum(colab.remaining, 0)
+  local ccuTotal = math.max(1, safeNum(colab.total, 2000))
+  local ccuBank = safeNum(colab.banked_extra, 0)
+  local ccuDaily = math.floor(safeNum(colab.daily_target_ccu, 0))
+  local ccuRatio = clamp(ccuRem / ccuTotal, 0, 1)
+  local ccuExp = formatMonthYear(colab.next_expiry_at)
+
+  local ccuSub = ccuBank > 0
+    and string.format("(+%s banked) · %s exp", formatCommaInt(ccuBank), ccuExp)
+    or string.format("%s expiration · %d CCU/day", ccuExp, ccuDaily)
+
+  return ui.column({
+    fill = CARD_BG,
+    border = BORDER,
+    borderWidth = 1,
+    radius = 8,
+    padding = 12,
+    gap = 10,
+    align = "stretch",
+  }, {
+    ui.label({
+      text = "Google AI Ultra ($99.99/mo)",
+      fontSize = 13,
+      fontWeight = "semibold",
+      color = TEXT_PRIMARY,
+    }),
+
+    -- Micro-bar 1: GCP Credits
+    ui.column({ gap = 4, align = "stretch" }, {
+      ui.row({ justify = "space_between", align = "center" }, {
+        ui.label({ text = "GCP Credits", fontSize = 12, fontWeight = "medium", color = TEXT_PRIMARY }),
+        ui.label({
+          text = string.format("$%.2f / $%.2f (%.1f%%)", gcpRem, gcpTotal, gcpRemPct),
+          fontSize = 11,
+          fontWeight = "medium",
+          color = BLUE,
+        }),
+      }),
+      ui.progress({
+        progress = clamp(gcpRem / gcpTotal, 0, 1),
+        fill = BLUE,
+        track = BORDER,
+        height = 6,
+        radius = 3,
+      }),
+      ui.label({
+        text = gcpExp .. " expiration",
+        fontSize = 10,
+        color = TEXT_MUTED,
+      }),
+    }),
+
+    ui.separator({ color = BORDER, thickness = 1 }),
+
+    -- Micro-bar 2: Colab CCUs
+    ui.column({ gap = 4, align = "stretch" }, {
+      ui.row({ justify = "space_between", align = "center" }, {
+        ui.label({ text = "Colab CCUs", fontSize = 12, fontWeight = "medium", color = TEXT_PRIMARY }),
+        ui.label({
+          text = string.format("%s / %s CCU", formatCommaInt(ccuRem), formatCommaInt(ccuTotal)),
+          fontSize = 11,
+          fontWeight = "medium",
+          color = EMERALD,
+        }),
+      }),
+      ui.progress({
+        progress = ccuRatio,
+        fill = EMERALD,
+        track = BORDER,
+        height = 6,
+        radius = 3,
+      }),
+      ui.label({
+        text = ccuSub,
+        fontSize = 10,
+        color = TEXT_MUTED,
+      }),
+    }),
+  })
+end
+
+local function renderClaimDrawer(alert: any)
+  local title = safeStr(alert.title, "Manual Claim Pending · $100 OpenAI API Grant")
+  local id = safeStr(alert.id, "oai_claim")
+  local claimLabel = id == "gcp_claim" and "✓ Mark GCP Claimed" or "✓ Mark OpenAI Claimed"
+
+  return ui.column({
+    fill = AMBER_BG,
+    border = AMBER,
+    borderWidth = 1,
+    radius = 8,
+    padding = 10,
+    gap = 8,
+    align = "stretch",
+  }, {
+    ui.row({ gap = 6, align = "center" }, {
+      ui.glyph({ name = "alert-triangle", size = 14, color = AMBER }),
+      ui.label({
+        text = title,
+        fontSize = 11,
+        fontWeight = "semibold",
+        color = AMBER,
+        maxLines = 2,
+        flexGrow = 1,
+      }),
+    }),
+    ui.row({ gap = 6, align = "center" }, {
+      ui.button({
+        text = claimLabel,
+        variant = "primary",
+        height = 30,
+        fontSize = 11,
+        flexGrow = 1,
+        onClick = "onClaimClicked",
+      }),
+      ui.button({
+        text = "↗ Open Billing",
+        variant = "outline",
+        height = 30,
+        fontSize = 11,
+        onClick = "onOpenBillingClicked",
+      }),
+    }),
+  })
+end
+
+local function renderFooter()
+  return ui.row({ gap = 8, justify = "space_between", align = "center" }, {
+    ui.button({
+      text = "Open TUI",
+      glyph = "terminal-2",
+      glyphSize = 13,
+      fontSize = 12,
+      height = 32,
+      variant = "secondary",
+      flexGrow = 1,
+      onClick = "onOpenTuiClicked",
+    }),
+    ui.button({
+      text = "↻ Refresh",
+      fontSize = 12,
+      height = 32,
+      variant = "outline",
+      flexGrow = 1,
+      onClick = "onRefreshClicked",
+    }),
+  })
+end
+
+local function render()
+  local rootChildren: { any } = {}
+
+  if type(currentState) ~= "table" or type(currentState.pools) ~= "table" then
+    table.insert(rootChildren, renderHeader("No state", true))
+    table.insert(rootChildren, ui.column({
+      fill = CARD_BG,
+      border = BORDER,
+      borderWidth = 1,
+      radius = 8,
+      padding = 14,
+      gap = 6,
+      align = "stretch",
+    }, {
+      ui.label({
+        text = "No subscription state found",
+        fontSize = 13,
+        fontWeight = "semibold",
+        color = TEXT_PRIMARY,
+      }),
+      ui.label({
+        text = safeStr(lastError, "~/.local/state/subtrack/state.json not initialized yet."),
+        fontSize = 11,
+        color = TEXT_MUTED,
+        maxLines = 3,
+      }),
+    }))
+    if busyMessage then
+      table.insert(rootChildren, ui.label({ text = busyMessage, fontSize = 11, color = AMBER }))
+    end
+    table.insert(rootChildren, renderFooter())
+    panel.render(ui.column({
+      flexGrow = 1,
+      gap = 10,
+      align = "stretch",
+    }, rootChildren))
+    return
+  end
+
+  local syncText, stale = formatSyncedBadge(ageSeconds(currentState.updated_at))
+  local pools = currentState.pools
+  local oai = safeTable(pools.openai_api) or {}
+  local gcp = safeTable(pools.gcp_credits) or {}
+  local colab = safeTable(pools.colab_ccu) or {}
+
+  table.insert(rootChildren, renderHeader(syncText, stale))
+  table.insert(rootChildren, renderOpenAICard(oai))
+  table.insert(rootChildren, renderGoogleUltraCard(gcp, colab))
+
+  local alert = firstAlert()
+  if alert then
+    table.insert(rootChildren, renderClaimDrawer(alert))
+  end
+
+  if busyMessage then
+    table.insert(rootChildren, ui.label({
+      text = busyMessage,
+      fontSize = 10,
+      color = TEXT_MUTED,
+    }))
+  end
+
+  table.insert(rootChildren, renderFooter())
+
+  panel.render(ui.column({
+    flexGrow = 1,
+    gap = 10,
+    align = "stretch",
+  }, rootChildren))
+end
+
+-- ── Named global UI handlers (compatible with plugin_api = 3) ───────────────
+
+function onRefreshClicked()
+  busyMessage = "Syncing subscription state..."
+  render()
+  noctalia.runAsync("subtrack sync", function(res)
+    if res and res.exitCode == 0 then
+      busyMessage = nil
+    else
+      busyMessage = "Sync failed (is subtrack on PATH?)"
+    end
+    loadState()
+    bumpSharedRevision()
+    render()
+  end, 30000)
+end
+
+function onClaimClicked()
+  local alert = firstAlert()
+  local poolArg = "openai_api"
+  if alert and safeStr(alert.id, "") == "gcp_claim" then
+    poolArg = "gcp_credits"
+  end
+  busyMessage = "Marking " .. poolArg .. " claimed..."
+  render()
+  noctalia.runAsync("subtrack claim " .. poolArg, function(res)
+    if res and res.exitCode == 0 then
+      busyMessage = nil
+      noctalia.notify("AI SubTrack", "Marked " .. poolArg .. " as claimed.")
+    else
+      busyMessage = "Claim command failed"
+    end
+    loadState()
+    bumpSharedRevision()
+    render()
+  end, 15000)
+end
+
+function onOpenBillingClicked()
+  local alert = firstAlert()
+  local url = safeStr(alert and alert.action_url, "https://platform.openai.com/settings/organization/billing/overview")
+  -- Only allow http(s) URLs with safe characters before passing to xdg-open.
+  if not string.match(url, "^https?://[%w%-%._~:/%?#%[%]@!$&'%(%)%*%+,;=%%]+$") then
+    noctalia.notify("AI SubTrack", "Refused invalid billing URL.")
+    return
+  end
+  local quoted = "'" .. string.gsub(url, "'", "'\\''") .. "'"
+  noctalia.runAsync("xdg-open " .. quoted)
+end
+
+function onOpenTuiClicked()
+  local customCmd = readTerminalCmd()
+  if customCmd and customCmd ~= "" then
+    noctalia.runAsync(customCmd)
+  else
+    noctalia.runInTerminal("subtrack -w")
+  end
+  panel.close()
+end
+
+-- ── Panel lifecycle & shared state synchronization ──────────────────────────
+
+noctalia.state.watch("subtrack.rev", function(_rev)
+  loadState()
+  render()
+end)
+
+function onOpen(_context)
+  noctalia.setUpdateInterval(POLL_MS)
+  busyMessage = nil
+  loadState()
+  render()
+end
+
+function update()
+  loadState()
+  render()
+end

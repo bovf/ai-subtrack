@@ -1,0 +1,571 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"os/signal"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/local/ai-subtrack/pkgs/subtrack/internal/ledger"
+)
+
+// WatchOptions supplies callbacks for interactive watch mode (`subtrack -w`).
+type WatchOptions struct {
+	In            *os.File
+	Out           io.Writer
+	TickInterval  time.Duration
+	GPURates      map[string]float64
+	LoadSnapshot  func() (ledger.StateSnapshot, error)
+	OnToggleClaim func(poolKey string) (string, ledger.StateSnapshot, error)
+	OnLogColab    func(gpu string, hours float64) (string, ledger.StateSnapshot, error)
+	OnSync        func(ctx context.Context) (string, ledger.StateSnapshot, error)
+	OnOpenURL     func(url string) error
+}
+
+type poolRowMeta struct {
+	key        string
+	billingURL string
+}
+
+var poolOrder = []poolRowMeta{
+	{key: "openai_api", billingURL: ledger.OpenAIBillingURL},
+	{key: "gcp_credits", billingURL: ledger.GCPBillingURL},
+	{key: "colab_ccu", billingURL: ledger.ColabBillingURL},
+}
+
+// RenderTable prints the plain Markdown/ASCII table for `subtrack` stdout and watch mode.
+// When watchMode is true, cursorIdx (0..2) highlights the selected pool with `>`.
+func RenderTable(snap ledger.StateSnapshot, now time.Time, cursorIdx int, watchMode bool) string {
+	localNow := now.Local()
+	tzName, _ := localNow.Zone()
+	if tzName == "" {
+		tzName = "UTC"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "SUBTRACK · %s %s (Synced %s)\n\n",
+		localNow.Format("2006-01-02 15:04"),
+		tzName,
+		formatRelativeAge(now, snap.UpdatedAt),
+	)
+
+	oai := snap.Pools.OpenAIAPI
+	gcp := snap.Pools.GCPCredits
+	colab := snap.Pools.ColabCCU
+
+	headers := []string{"POOL", "REMAINING", "USED", "PACE / TARGET", "EXPIRES / RESET", "STATUS"}
+	rows := [][]string{
+		{
+			formatPoolName(oai.Label, "OpenAI API", 0, cursorIdx, watchMode),
+			fmt.Sprintf("$%.2f / $%.2f", oai.Remaining, oai.Total),
+			fmt.Sprintf("%.1f%%", oai.UsedPct),
+			formatOpenAIPace(oai),
+			formatOpenAIReset(oai),
+			formatOpenAIStatus(oai),
+		},
+		{
+			formatPoolName(gcp.Label, "GCP Ultra", 1, cursorIdx, watchMode),
+			fmt.Sprintf("$%.2f / $%.2f", gcp.Remaining, gcp.Total),
+			fmt.Sprintf("%.1f%%", gcp.UsedPct),
+			"—",
+			formatRolloverExpiry(gcp.NextExpiryAt, "12m"),
+			formatSimpleStatus(gcp.Status),
+		},
+		{
+			formatPoolName(colab.Label, "Colab CCUs", 2, cursorIdx, watchMode),
+			fmt.Sprintf("%s / %s", formatCommaInt(colab.Remaining), formatCommaInt(colab.Total)),
+			fmt.Sprintf("%.1f%%", colab.UsedPct),
+			formatColabPace(colab),
+			formatRolloverExpiry(colab.NextExpiryAt, "90d"),
+			formatColabStatus(colab),
+		},
+	}
+
+	widths := make([]int, len(headers))
+	for i, h := range headers {
+		widths[i] = utf8.RuneCountInString(h)
+	}
+	for _, r := range rows {
+		for i, cell := range r {
+			if w := utf8.RuneCountInString(cell); w > widths[i] {
+				widths[i] = w
+			}
+		}
+	}
+
+	writeMarkdownRow(&b, headers, widths)
+	writeMarkdownSep(&b, widths)
+	for _, r := range rows {
+		writeMarkdownRow(&b, r, widths)
+	}
+
+	b.WriteString("\nACTIONS & FIFO BUCKETS\n")
+
+	for _, alert := range snap.Alerts {
+		if alert.DueInDays > 0 {
+			fmt.Fprintf(&b, "[!] %s (due in %dd · %s)\n", alert.Title, alert.DueInDays, alert.ActionURL)
+		} else {
+			fmt.Fprintf(&b, "[!] %s (%s)\n", alert.Title, alert.ActionURL)
+		}
+	}
+
+	if oai.Claimed && oai.Remaining > 0 {
+		if oai.Status == ledger.StatusUnderBurning {
+			fmt.Fprintf(&b, "[!] OpenAI API: Burn $%.2f in %d days (unused balance forfeits %s)\n",
+				oai.Remaining, oai.DaysLeft, oai.ResetAt.Format("Jan 02"))
+		} else {
+			fmt.Fprintf(&b, "[x] OpenAI API: On pace ($%.2f left, resets %s · HARD)\n",
+				oai.Remaining, oai.ResetAt.Format("Jan 02"))
+		}
+	}
+
+	if gcp.Claimed {
+		fmt.Fprintf(&b, "[x] Google Developer GCP link active ($%.2f/mo auto-credited)\n", ledger.GCPMonthlyGrantUSD)
+	} else {
+		fmt.Fprintf(&b, "[ ] Google Developer GCP link pending (run: subtrack claim gcp_credits)\n")
+	}
+
+	if len(colab.Buckets) > 0 {
+		parts := make([]string, 0, len(colab.Buckets))
+		for _, bucket := range colab.Buckets {
+			parts = append(parts, fmt.Sprintf("%s CCU (exp %s)",
+				formatCommaInt(int(math.Round(bucket.Remaining))),
+				bucket.ExpiresAt.Format("Jan 02"),
+			))
+		}
+		fmt.Fprintf(&b, "[i] Colab FIFO Queue: %s\n", strings.Join(parts, " -> "))
+	} else {
+		fmt.Fprintf(&b, "[i] Colab FIFO Queue: %s CCU (exp %s)\n",
+			formatCommaInt(colab.Remaining),
+			colab.NextExpiryAt.Format("Jan 02"),
+		)
+	}
+
+	return b.String()
+}
+
+// RunWatch runs the live-refreshing 1s watch TUI with single-key actions.
+func RunWatch(ctx context.Context, opts WatchOptions) error {
+	in := opts.In
+	if in == nil {
+		in = os.Stdin
+	}
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	tick := opts.TickInterval
+	if tick <= 0 {
+		tick = time.Second
+	}
+	openURL := opts.OnOpenURL
+	if openURL == nil {
+		openURL = OpenExternalURL
+	}
+
+	if !isTerminal(in.Fd()) {
+		return fmt.Errorf("watch mode (-w) requires an interactive terminal (TTY)")
+	}
+
+	oldState, err := makeRaw(in.Fd())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = restoreTerm(in.Fd(), oldState)
+		_, _ = fmt.Fprint(out, "\x1b[?25h\n")
+	}()
+
+	// Hide cursor during watch mode.
+	_, _ = fmt.Fprint(out, "\x1b[?25l")
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	keyCh := make(chan []byte, 32)
+	go readKeyLoop(in, keyCh)
+
+	snap, err := opts.LoadSnapshot()
+	statusMsg := "Ready"
+	if err != nil {
+		statusMsg = "Warning: " + err.Error()
+	}
+
+	cursor := 0
+	type promptMode int
+	const (
+		modeNormal promptMode = iota
+		modeLogGPU
+		modeLogHours
+	)
+	mode := modeNormal
+	inputBuf := ""
+	chosenGPU := ""
+
+	render := func() {
+		var frame strings.Builder
+		frame.WriteString("\x1b[H")
+		table := RenderTable(snap, time.Now(), cursor, true)
+		for _, line := range strings.Split(table, "\n") {
+			frame.WriteString(line)
+			frame.WriteString("\x1b[K\r\n")
+		}
+
+		switch mode {
+		case modeLogGPU:
+			gpus := sortedGPUNames(opts.GPURates)
+			fmt.Fprintf(&frame, "LOG COLAB GPU [%s] > %s_\x1b[K\r\n", gpus, inputBuf)
+			frame.WriteString("[Enter] confirm  [Esc] cancel\x1b[K\r\n")
+		case modeLogHours:
+			fmt.Fprintf(&frame, "LOG COLAB HOURS (%s @ %.1f CCU/hr) > %s_\x1b[K\r\n",
+				chosenGPU, opts.GPURates[chosenGPU], inputBuf)
+			frame.WriteString("[Enter] deduct FIFO  [Esc] cancel\x1b[K\r\n")
+		default:
+			fmt.Fprintf(&frame, "STATUS: %s\x1b[K\r\n", statusMsg)
+			frame.WriteString("[↑/↓ j/k] select  [c] toggle claim  [g] log GPU  [r] sync now  [o] open billing  [q] quit\x1b[K\r\n")
+		}
+		frame.WriteString("\x1b[J")
+		_, _ = io.WriteString(out, frame.String())
+	}
+
+	render()
+
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-sigCh:
+			return nil
+		case <-ticker.C:
+			if mode == modeNormal {
+				if latest, lErr := opts.LoadSnapshot(); lErr == nil {
+					snap = latest
+				}
+			}
+			render()
+		case buf, ok := <-keyCh:
+			if !ok {
+				return nil
+			}
+			if len(buf) == 0 {
+				continue
+			}
+
+			// Ctrl-C always exits cleanly.
+			if buf[0] == 3 {
+				return nil
+			}
+
+			if mode != modeNormal {
+				for _, b := range buf {
+					if b == 3 { // Ctrl-C
+						return nil
+					}
+					switch b {
+					case 27: // Esc
+						mode = modeNormal
+						inputBuf = ""
+						chosenGPU = ""
+						statusMsg = "Cancelled GPU session entry"
+					case '\r', '\n':
+						val := strings.TrimSpace(inputBuf)
+						switch mode {
+						case modeLogGPU:
+							gpu := strings.ToLower(val)
+							if _, ok := opts.GPURates[gpu]; !ok {
+								statusMsg = fmt.Sprintf("Unknown GPU %q (choose: %s)", gpu, sortedGPUNames(opts.GPURates))
+								mode = modeNormal
+								inputBuf = ""
+							} else {
+								chosenGPU = gpu
+								inputBuf = ""
+								mode = modeLogHours
+							}
+						case modeLogHours:
+							hrs, parseErr := strconv.ParseFloat(val, 64)
+							if parseErr != nil || hrs <= 0 {
+								statusMsg = fmt.Sprintf("Invalid hours %q", val)
+							} else if opts.OnLogColab != nil {
+								msg, updated, logErr := opts.OnLogColab(chosenGPU, hrs)
+								if logErr != nil {
+									statusMsg = "Error: " + logErr.Error()
+								} else {
+									snap = updated
+									statusMsg = msg
+								}
+							}
+							mode = modeNormal
+							inputBuf = ""
+							chosenGPU = ""
+						}
+					case 127, 8: // Backspace
+						if len(inputBuf) > 0 {
+							inputBuf = inputBuf[:len(inputBuf)-1]
+						}
+					default:
+						if b >= 32 && b < 127 {
+							inputBuf += string(b)
+						}
+					}
+				}
+				render()
+				continue
+			}
+
+			// Normal watch-mode single-key commands.
+			if len(buf) >= 3 && buf[0] == 27 && buf[1] == '[' {
+				switch buf[2] {
+				case 'A': // Up arrow
+					cursor = (cursor + len(poolOrder) - 1) % len(poolOrder)
+				case 'B': // Down arrow
+					cursor = (cursor + 1) % len(poolOrder)
+				}
+				render()
+				continue
+			}
+
+			switch buf[0] {
+			case 'q', 'Q':
+				return nil
+			case 'k', 'K':
+				cursor = (cursor + len(poolOrder) - 1) % len(poolOrder)
+			case 'j', 'J':
+				cursor = (cursor + 1) % len(poolOrder)
+			case 'c', 'C':
+				if opts.OnToggleClaim != nil {
+					msg, updated, cErr := opts.OnToggleClaim(poolOrder[cursor].key)
+					if cErr != nil {
+						statusMsg = "Claim: " + cErr.Error()
+					} else {
+						snap = updated
+						statusMsg = msg
+					}
+				}
+			case 'g', 'G':
+				mode = modeLogGPU
+				inputBuf = ""
+				chosenGPU = ""
+			case 'r', 'R':
+				if opts.OnSync != nil {
+					statusMsg = "Syncing..."
+					render()
+					msg, updated, sErr := opts.OnSync(ctx)
+					if sErr != nil {
+						statusMsg = "Sync error: " + sErr.Error()
+					} else {
+						snap = updated
+						statusMsg = msg
+					}
+				}
+			case 'o', 'O':
+				targetURL := poolOrder[cursor].billingURL
+				if oErr := openURL(targetURL); oErr != nil {
+					statusMsg = "Open URL failed: " + oErr.Error()
+				} else {
+					statusMsg = "Opened " + targetURL
+				}
+			}
+			render()
+		}
+	}
+}
+
+// OpenExternalURL launches xdg-open detached for the given URL.
+func OpenExternalURL(targetURL string) error {
+	if !strings.HasPrefix(targetURL, "https://") && !strings.HasPrefix(targetURL, "http://") {
+		return fmt.Errorf("refusing non-http URL %q", targetURL)
+	}
+	cmd := exec.Command("xdg-open", targetURL)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	return cmd.Start()
+}
+
+func readKeyLoop(in *os.File, ch chan<- []byte) {
+	defer close(ch)
+	buf := make([]byte, 8)
+	for {
+		n, err := in.Read(buf)
+		if err != nil {
+			return
+		}
+		if n > 0 {
+			cp := make([]byte, n)
+			copy(cp, buf[:n])
+			ch <- cp
+		}
+	}
+}
+
+func formatPoolName(label, fallback string, idx, cursorIdx int, watchMode bool) string {
+	name := label
+	if strings.TrimSpace(name) == "" {
+		name = fallback
+	}
+	if !watchMode {
+		return name
+	}
+	if idx == cursorIdx {
+		return "> " + name
+	}
+	return "  " + name
+}
+
+func formatOpenAIPace(p ledger.OpenAIPool) string {
+	if p.Remaining <= 0 {
+		return "—"
+	}
+	return fmt.Sprintf("$%.2f / day", p.DailyTargetUSD)
+}
+
+func formatOpenAIReset(p ledger.OpenAIPool) string {
+	if p.ResetAt.IsZero() {
+		return "—"
+	}
+	return fmt.Sprintf("%s (%dd · HARD)", p.ResetAt.Format("Jan 02"), p.DaysLeft)
+}
+
+func formatOpenAIStatus(p ledger.OpenAIPool) string {
+	switch p.Status {
+	case ledger.StatusUnderBurning:
+		return "! UNDER-BURNING"
+	case ledger.StatusClaimPending:
+		return "! CLAIM PENDING"
+	case ledger.StatusDepleted:
+		return "DEPLETED"
+	default:
+		return "OK"
+	}
+}
+
+func formatSimpleStatus(status string) string {
+	switch status {
+	case ledger.StatusClaimPending:
+		return "! CLAIM PENDING"
+	case ledger.StatusExpiringSoon:
+		return "! EXPIRING SOON"
+	case ledger.StatusDepleted:
+		return "DEPLETED"
+	default:
+		return "OK"
+	}
+}
+
+func formatColabPace(p ledger.ColabPool) string {
+	if p.DailyTargetCCU <= 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%s CCU / day", formatCommaInt(p.DailyTargetCCU))
+}
+
+func formatColabStatus(p ledger.ColabPool) string {
+	base := formatSimpleStatus(p.Status)
+	if p.BankedExtra > 0 {
+		return fmt.Sprintf("%s (+%s bank)", base, formatCommaInt(p.BankedExtra))
+	}
+	return base
+}
+
+func formatRolloverExpiry(t time.Time, window string) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return fmt.Sprintf("%s (%s)", t.Format("Jan 02, 2006"), window)
+}
+
+func formatRelativeAge(now, updated time.Time) string {
+	if updated.IsZero() {
+		return "never"
+	}
+	d := now.Sub(updated)
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Minute {
+		return "just now"
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	}
+	if d < 24*time.Hour {
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+}
+
+func formatCommaInt(n int) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := strconv.Itoa(n)
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var out []byte
+	rem := len(s) % 3
+	if rem > 0 {
+		out = append(out, s[:rem]...)
+		if len(s) > rem {
+			out = append(out, ',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			out = append(out, ',')
+		}
+		out = append(out, s[i:i+3]...)
+	}
+	if neg {
+		return "-" + string(out)
+	}
+	return string(out)
+}
+
+func writeMarkdownRow(b *strings.Builder, cells []string, widths []int) {
+	b.WriteByte('|')
+	for i, c := range cells {
+		b.WriteByte(' ')
+		b.WriteString(c)
+		pad := widths[i] - utf8.RuneCountInString(c)
+		if pad > 0 {
+			b.WriteString(strings.Repeat(" ", pad))
+		}
+		b.WriteString(" |")
+	}
+	b.WriteByte('\n')
+}
+
+func writeMarkdownSep(b *strings.Builder, widths []int) {
+	b.WriteByte('|')
+	for _, w := range widths {
+		b.WriteString(strings.Repeat("-", w+2))
+		b.WriteByte('|')
+	}
+	b.WriteByte('\n')
+}
+
+func sortedGPUNames(rates map[string]float64) string {
+	keys := make([]string, 0, len(rates))
+	for k := range rates {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, "/")
+}

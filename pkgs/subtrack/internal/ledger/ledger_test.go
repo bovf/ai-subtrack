@@ -1,0 +1,267 @@
+package ledger_test
+
+import (
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/local/ai-subtrack/pkgs/subtrack/internal/config"
+	"github.com/local/ai-subtrack/pkgs/subtrack/internal/ledger"
+	"github.com/local/ai-subtrack/pkgs/subtrack/internal/state"
+)
+
+func TestOpenAIHardResetAndBurnPace(t *testing.T) {
+	// Cycle anchored on the 19th: Nov 19 00:00Z -> Dec 19 00:00Z (30 days).
+	cycleStart := time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+
+	l := ledger.NewDefault(cycleStart, 19, 1, 1)
+	if err := l.SetClaim("openai_api", true, cycleStart.Add(8*24*time.Hour)); err != nil {
+		t.Fatalf("SetClaim failed: %v", err)
+	}
+	l.ApplyOpenAISpend(35.80, now)
+
+	snap := l.Snapshot(now)
+	oai := snap.Pools.OpenAIAPI
+
+	if oai.Remaining != 64.20 {
+		t.Fatalf("expected remaining 64.20, got %.2f", oai.Remaining)
+	}
+	if oai.Total != 100.00 {
+		t.Fatalf("expected total 100.00, got %.2f", oai.Total)
+	}
+	if oai.UsedPct != 35.8 {
+		t.Fatalf("expected used_pct 35.8, got %.1f", oai.UsedPct)
+	}
+	if oai.DaysLeft != 7 {
+		t.Fatalf("expected days_left 7, got %d", oai.DaysLeft)
+	}
+	if math.Abs(oai.DailyTargetUSD-9.17) > 0.01 {
+		t.Fatalf("expected daily_target_usd ~9.17, got %.2f", oai.DailyTargetUSD)
+	}
+	if oai.PaceTargetUSD < 75.0 || oai.PaceTargetUSD > 80.0 {
+		t.Fatalf("expected pace_target_usd in [75, 80], got %.2f", oai.PaceTargetUSD)
+	}
+	if oai.Rollover {
+		t.Fatalf("expected openai_api rollover=false")
+	}
+	if oai.Status != ledger.StatusUnderBurning {
+		t.Fatalf("expected status UNDER_BURNING, got %s", oai.Status)
+	}
+	if len(snap.Alerts) != 0 {
+		t.Fatalf("expected 0 alerts after claim, got %+v", snap.Alerts)
+	}
+
+	// Verify mid-cycle behind-pace (>15%) triggers UNDER_BURNING even with >7 days left.
+	midCycle := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC) // 15/30 days = $50 ideal spend
+	lMid := ledger.NewDefault(cycleStart, 19, 1, 1)
+	_ = lMid.SetClaim("openai_api", true, cycleStart)
+	lMid.ApplyOpenAISpend(30.00, midCycle) // $20 behind ideal $50 (>15%)
+	if got := lMid.Snapshot(midCycle).Pools.OpenAIAPI.Status; got != ledger.StatusUnderBurning {
+		t.Fatalf("expected UNDER_BURNING when >15%% behind pace mid-cycle, got %s", got)
+	}
+
+	// Verify on-pace spend produces OK.
+	lMid.ApplyOpenAISpend(45.00, midCycle) // only $5 behind ideal $50
+	if got := lMid.Snapshot(midCycle).Pools.OpenAIAPI.Status; got != ledger.StatusOK {
+		t.Fatalf("expected OK when on pace, got %s", got)
+	}
+
+	// Verify hard end-of-cycle reset forfeits unused $64.20 and auto-renews claimed=true!
+	afterReset := time.Date(2026, 12, 19, 0, 1, 0, 0, time.UTC)
+	snapAfter := l.Snapshot(afterReset)
+	oaiAfter := snapAfter.Pools.OpenAIAPI
+
+	if oaiAfter.Remaining != 100.00 {
+		t.Fatalf("expected hard reset remaining=100.00 (no rollover), got %.2f", oaiAfter.Remaining)
+	}
+	if oaiAfter.UsedPct != 0.0 {
+		t.Fatalf("expected hard reset used_pct=0.0, got %.1f", oaiAfter.UsedPct)
+	}
+	if !oaiAfter.Claimed {
+		t.Fatalf("expected claimed=true to persist across monthly auto-renewal")
+	}
+	expectedNextReset := time.Date(2027, 1, 19, 0, 0, 0, 0, time.UTC)
+	if !oaiAfter.ResetAt.Equal(expectedNextReset) {
+		t.Fatalf("expected next reset %s, got %s", expectedNextReset, oaiAfter.ResetAt)
+	}
+}
+
+func TestOpenAIUnclaimedAlertAndGraceCountdown(t *testing.T) {
+	subStart := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC) // 3 days in -> 4 days left to 7d mark
+
+	l := ledger.NewDefault(subStart, 1, 1, 1)
+	snap := l.Snapshot(now)
+
+	if snap.Pools.OpenAIAPI.Claimed {
+		t.Fatalf("expected initial openai_api claimed=false")
+	}
+	if snap.Pools.OpenAIAPI.Status != ledger.StatusClaimPending {
+		t.Fatalf("expected CLAIM_PENDING status, got %s", snap.Pools.OpenAIAPI.Status)
+	}
+	if len(snap.Alerts) != 1 {
+		t.Fatalf("expected 1 alert, got %d", len(snap.Alerts))
+	}
+	alert := snap.Alerts[0]
+	if alert.ID != "oai_claim" || alert.DueInDays != 4 || alert.ActionURL != ledger.OpenAIBillingURL {
+		t.Fatalf("unexpected alert payload: %+v", alert)
+	}
+}
+
+func TestColab90DayFIFODepletionAcrossBatches(t *testing.T) {
+	// Seed 3 monthly 2,000 CCU grants: Oct 1, Nov 1, Dec 1 (up to 6,000 CCU banked).
+	oct1 := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	dec12 := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+	rates := config.DefaultGPURates()
+
+	l := ledger.NewDefault(oct1, 1, 1, 1)
+	l.AdvanceCycles(dec12)
+
+	if len(l.Colab.Buckets) != 3 {
+		t.Fatalf("expected 3 active 90-day Colab batches on Dec 12, got %d: %+v", len(l.Colab.Buckets), l.Colab.Buckets)
+	}
+
+	snap0 := l.Snapshot(dec12)
+	if snap0.Pools.ColabCCU.Remaining != 2000 || snap0.Pools.ColabCCU.BankedExtra != 4000 {
+		t.Fatalf("expected 2000 remaining + 4000 banked across 3 cycles, got %d + %d",
+			snap0.Pools.ColabCCU.Remaining, snap0.Pools.ColabCCU.BankedExtra)
+	}
+
+	// Deduct 100 hours on A100 (14.0 CCU/hr = 1,400 CCU) -> depletes ONLY oldest (Oct 1) batch.
+	deducted, rate, shortfall, err := l.LogColabUsage("a100", 100, rates, dec12)
+	if err != nil {
+		t.Fatalf("LogColabUsage failed: %v", err)
+	}
+	if deducted != 1400 || rate != 14.0 || shortfall != 0 {
+		t.Fatalf("unexpected deduction result: deducted=%.2f rate=%.1f shortfall=%.2f", deducted, rate, shortfall)
+	}
+	if len(l.Colab.Buckets) != 3 {
+		t.Fatalf("expected 3 batches still active, got %d", len(l.Colab.Buckets))
+	}
+	if l.Colab.Buckets[0].Remaining != 600 || l.Colab.Buckets[1].Remaining != 2000 || l.Colab.Buckets[2].Remaining != 2000 {
+		t.Fatalf("expected FIFO [600, 2000, 2000], got [%.1f, %.1f, %.1f]",
+			l.Colab.Buckets[0].Remaining, l.Colab.Buckets[1].Remaining, l.Colab.Buckets[2].Remaining)
+	}
+
+	// Deduct another 100 hours on A100 (1,400 CCU) -> drains remaining 600 from Oct 1 and spills 800 into Nov 1!
+	deducted, _, shortfall, err = l.LogColabUsage("a100", 100, rates, dec12)
+	if err != nil {
+		t.Fatalf("second LogColabUsage failed: %v", err)
+	}
+	if deducted != 1400 || shortfall != 0 {
+		t.Fatalf("unexpected second deduction: deducted=%.2f shortfall=%.2f", deducted, shortfall)
+	}
+	if len(l.Colab.Buckets) != 2 {
+		t.Fatalf("expected empty oldest batch pruned leaving 2 batches, got %d: %+v", len(l.Colab.Buckets), l.Colab.Buckets)
+	}
+	if l.Colab.Buckets[0].Remaining != 1200 || l.Colab.Buckets[1].Remaining != 2000 {
+		t.Fatalf("expected FIFO spillover [1200, 2000], got [%.1f, %.1f]",
+			l.Colab.Buckets[0].Remaining, l.Colab.Buckets[1].Remaining)
+	}
+
+	// Verify 90-day expiration prunes Nov 1 batch once past Jan 30 (Nov 1 + 90d = Jan 30 00:00Z).
+	feb2 := time.Date(2027, 2, 2, 0, 0, 0, 0, time.UTC)
+	l.AdvanceCycles(feb2)
+	for _, b := range l.Colab.Buckets {
+		if !b.ExpiresAt.After(feb2) {
+			t.Fatalf("expired batch was not pruned: %+v", b)
+		}
+		if b.ID == "colab-2026-11-01" {
+			t.Fatalf("Nov 1 batch should have expired after 90 days by Feb 2")
+		}
+	}
+}
+
+func TestGCP12MonthFIFORollover(t *testing.T) {
+	nov1 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	dec12 := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+
+	l := ledger.NewDefault(nov1, 1, 1, 1)
+	l.AdvanceCycles(dec12)
+	if len(l.GCP.Buckets) != 2 {
+		t.Fatalf("expected 2 GCP monthly buckets (Nov & Dec), got %d", len(l.GCP.Buckets))
+	}
+
+	// Spend $45 -> consumes all $40 from Nov 2026 bucket and $5 from Dec 2026 bucket.
+	deducted, shortfall, err := l.ApplyGCPSpend(45.00, dec12)
+	if err != nil {
+		t.Fatalf("ApplyGCPSpend failed: %v", err)
+	}
+	if deducted != 45.00 || shortfall != 0 {
+		t.Fatalf("expected deducted=45.00 shortfall=0, got %.2f / %.2f", deducted, shortfall)
+	}
+	if len(l.GCP.Buckets) != 1 || l.GCP.Buckets[0].Remaining != 35.00 {
+		t.Fatalf("expected 1 remaining GCP bucket with $35.00, got %+v", l.GCP.Buckets)
+	}
+}
+
+func TestAtomicStateJSONSerialization(t *testing.T) {
+	tmpDir := t.TempDir()
+	statePath := filepath.Join(tmpDir, "state.json")
+	ledgerPath := filepath.Join(tmpDir, "ledger.json")
+
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+	l := ledger.NewDefault(time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC), 19, 1, 1)
+	_ = l.SetClaim("openai_api", true, now)
+	l.ApplyOpenAISpend(35.80, now)
+
+	snap, err := state.SaveAll(ledgerPath, statePath, l, now)
+	if err != nil {
+		t.Fatalf("SaveAll failed: %v", err)
+	}
+
+	// Verify no leftover temp files remain in tmpDir after atomic rename.
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected exactly 2 files (ledger.json, state.json), got %d", len(entries))
+	}
+
+	// Verify raw JSON contract structure matches the shared state schema.
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("ReadFile state.json failed: %v", err)
+	}
+	var generic map[string]any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		t.Fatalf("state.json is invalid JSON: %v", err)
+	}
+
+	if _, ok := generic["updated_at"]; !ok {
+		t.Fatalf("missing top-level updated_at")
+	}
+	alertsVal, ok := generic["alerts"].([]any)
+	if !ok {
+		t.Fatalf("expected alerts to be a JSON array, got %T", generic["alerts"])
+	}
+	if len(alertsVal) != 0 {
+		t.Fatalf("expected empty alerts slice, got %v", alertsVal)
+	}
+	pools, ok := generic["pools"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing pools object")
+	}
+	for _, key := range []string{"openai_api", "gcp_credits", "colab_ccu"} {
+		if _, exists := pools[key]; !exists {
+			t.Fatalf("missing required pool %q in state.json", key)
+		}
+	}
+
+	// Round-trip deserialize and verify values match.
+	loaded, err := state.LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState failed: %v", err)
+	}
+	if loaded.Pools.OpenAIAPI.Remaining != snap.Pools.OpenAIAPI.Remaining {
+		t.Fatalf("round-trip mismatch: got %.2f want %.2f", loaded.Pools.OpenAIAPI.Remaining, snap.Pools.OpenAIAPI.Remaining)
+	}
+	if loaded.Pools.OpenAIAPI.Status != ledger.StatusUnderBurning {
+		t.Fatalf("expected UNDER_BURNING after round-trip, got %s", loaded.Pools.OpenAIAPI.Status)
+	}
+}

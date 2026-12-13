@@ -1,0 +1,273 @@
+# `ai-subtrack`
+
+Track monthly AI subscription credits, burn pace, and FIFO expiration windows for **ChatGPT Pro ($100/mo)** and **Google AI Ultra ($99.99/mo)** on **NixOS**.
+
+`ai-subtrack` splits cleanly into two components synchronized through an atomic local state contract (`~/.local/state/subtrack/state.json`):
+
+- **`pkgs/subtrack`** — Zero-CGO Go polling daemon (`subtrackd`) and instant Markdown/ASCII CLI + 1s live watch TUI (`subtrack`).
+- **`pkgs/noctalia-subtrack`** — Noctalia Shell (API v3) Wayland bar pill (`widget.luau`) and `340px` declarative popout panel (`panel.luau`).
+
+---
+
+## Credit Pools Modeled
+
+| Pool | Subscription | Monthly Grant | Rollover / Expiry | Notes |
+| --- | --- | --- | --- | --- |
+| `openai_api` | ChatGPT Pro ($100/mo) | `$100.00 / mo` | **Hard cycle reset** (`rollover: false`) | One-time manual claim after initial 7-day mark, auto-renews monthly. Flags `UNDER_BURNING` when `days_left <= 7` & `remaining > 20%`, or >15% behind ideal burn pace. |
+| `gcp_credits` | Google AI Ultra ($99.99/mo) | `$40.00 / mo` | **12-month FIFO** (`rollover: true`) | Requires linking Google Developer Program benefit to Cloud Billing. Supports `manual` or `bigquery` billing export. |
+| `colab_ccu` | Google AI Ultra ($99.99/mo) | `2,000 CCU / mo` | **90-day FIFO** (`rollover: true`, up to ~6,000 CCU banked) | Log sessions with `subtrack log-colab <gpu> <hours>` (`t4: 1.9`, `l4: 4.8`, `g4: 6.5`, `a100: 14.0` CCU/hr, configurable). |
+
+---
+
+## 1. NixOS Development Environment (`direnv` / `nix develop`)
+
+The repository ships a modular Nix flake (`flake.nix`, `nix/shells/devshell.nix`, `nix/apps/*.nix`, `nix/modules/*.nix`) and a tracked `.envrc` containing `use flake`.
+
+### Automatic activation via `direnv`
+
+```bash
+direnv allow
+```
+
+### Manual activation via `nix develop`
+
+```bash
+nix develop
+```
+
+Inside an interactive Bash shell, the devshell enables a custom prompt indicator showing:
+
+```text
+[subtrack-dev] (go1.27.4 · main · oai:UNDER_BURNING) ~/ai-subtrack$
+```
+
+Included devshell tools: `go`, `gopls`, `golangci-lint`, `gnumake`, `jq`, `sqlite`, `direnv`, `nix-direnv`, `luau`, `luau-lsp`, and `xdg-utils` (with `CGO_ENABLED=0`).
+
+> **Note on Noctalia CLI:** `luau` and `luau-lsp` are provided directly by `nixpkgs` inside the devshell. The `noctalia` shell CLI (`noctalia plugins lint`, `noctalia msg ...`) is distributed via Noctalia's own Nix flake/package rather than `nixpkgs`; make sure `noctalia` (v5+) is installed in your NixOS/Home Manager profile and on `PATH` when running `make lint-noctalia` or `nix run .#lint-noctalia`.
+
+---
+
+## 2. Flake Apps & `Makefile` Targets
+
+### Flake Apps (`nix run`)
+
+```bash
+nix run .#sync           # Run one immediate poll cycle and atomically write state.json
+nix run .#tui            # Launch the live-refreshing 1s watch TUI (subtrack -w)
+nix run .#lint-noctalia  # Run `noctalia plugins lint .` against pkgs/noctalia-subtrack
+nix run .                # Print the plain Markdown/ASCII status table and exit immediately
+```
+
+### `Makefile` Targets
+
+```bash
+make build          # Zero-CGO builds bin/subtrack and bin/subtrackd
+make test           # Runs all Go unit tests (CGO_ENABLED=0)
+make lint           # Runs go vet and golangci-lint
+make run-cli        # Prints the Markdown/ASCII table via `go run`
+make run-watch      # Launches interactive watch mode (`subtrack -w`)
+make lint-noctalia  # Lints pkgs/noctalia-subtrack via `noctalia plugins lint .`
+make check          # Runs build + test + lint + lint-noctalia
+```
+
+### Flake Validation
+
+```bash
+nix flake check
+```
+
+---
+
+## 3. Configuration (`~/.config/subtrack/config.toml`)
+
+Generate a starter configuration file:
+
+```bash
+subtrack init-config
+```
+
+Example `~/.config/subtrack/config.toml`:
+
+```toml
+# Environment variable OPENAI_ADMIN_KEY overrides openai_admin_key.
+openai_admin_key = ""
+openai_cycle_start_day = 19
+
+# "manual" (default) or "bigquery"
+gcp_billing_mode = "manual"
+gcp_bq_table = ""
+gcp_cycle_start_day = 1
+
+colab_cycle_start_day = 1
+terminal_cmd = "foot -e subtrack -w"
+
+[colab_gpu_rates]
+t4 = 1.9
+l4 = 4.8
+g4 = 6.5
+a100 = 14.0
+```
+
+- **OpenAI API Costs polling:** Set `OPENAI_ADMIN_KEY` (recommended via environment or `EnvironmentFile` from `sops-nix`/`agenix`) to enable `GET /v1/organization/costs` polling. Without a key, `subtrack sync` runs cleanly in local/manual mode (`subtrack log-openai <usd>`).
+- **GCP Billing:** Defaults to `gcp_billing_mode = "manual"` (`subtrack log-gcp <usd>`). Set `gcp_billing_mode = "bigquery"` and `gcp_bq_table = "project.dataset.table"` to query BigQuery via `GCP_ACCESS_TOKEN` (REST) or the `bq` CLI, with automatic fallback to the local ledger if unavailable.
+
+---
+
+## 4. CLI & Watch TUI Usage
+
+```bash
+# Instant plain Markdown/ASCII table to stdout (0ms TUI lock-in)
+subtrack
+
+# Raw shared JSON snapshot
+subtrack --json
+
+# Live-refreshing 1s watch TUI with minimal cursor (`>`) and single-key actions:
+#   [↑/↓ j/k] select pool   [c] toggle claim   [g] inline GPU logger
+#   [r] force sync now      [o] open billing   [q] quit
+subtrack -w
+
+# Mutations (all atomically rewrite ~/.local/state/subtrack/state.json immediately)
+subtrack sync
+subtrack claim openai_api
+subtrack claim gcp_credits
+subtrack log-colab a100 2.5
+subtrack log-gcp 8.50
+```
+
+---
+
+## 5. Installing the Noctalia Shell Plugin (`pkgs/noctalia-subtrack`)
+
+### Option A: Local Development Source via `noctalia msg`
+
+Add this repository's `pkgs/` directory (which contains the `noctalia-subtrack/` plugin folder matching `id = "local/noctalia-subtrack"`) as a local plugin source:
+
+```bash
+noctalia msg plugins source add local path /path/to/ai-subtrack/pkgs
+noctalia msg plugins enable local/noctalia-subtrack
+```
+
+Then add the **AI SubTrack** widget (`local/noctalia-subtrack:bar`) to your Noctalia bar in Settings (or toggle the panel directly with `noctalia msg panel-toggle local/noctalia-subtrack:panel`).
+
+Verify manifest & Luau health anytime with:
+
+```bash
+nix run .#lint-noctalia
+# or
+cd pkgs/noctalia-subtrack && noctalia plugins lint .
+```
+
+### Option B: Home Manager Module (Declarative)
+
+See Section 6 below — enabling `services.subtrack.noctaliaPlugin.enable = true;` automatically installs the plugin to `~/.local/share/noctalia/plugins/noctalia-subtrack`.
+
+---
+
+## 6. Running `subtrackd` via Systemd User Service / Timer
+
+### Option A: Manual User Units
+
+Copy the included unit files from `pkgs/subtrack/systemd/` (or from `nix build .#subtrackd` -> `result/share/systemd/user/`):
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp pkgs/subtrack/systemd/subtrackd.service ~/.config/systemd/user/
+# Optional: if using the 15-minute timer instead of the persistent daemon:
+cp pkgs/subtrack/systemd/subtrackd.timer pkgs/subtrack/systemd/subtrackd-sync.service ~/.config/systemd/user/
+
+systemctl --user daemon-reload
+
+# Persistent background daemon (polls every 15m):
+systemctl --user enable --now subtrackd.service
+
+# OR systemd timer mode (runs `subtrackd --once` every 15m):
+# systemctl --user enable --now subtrackd.timer
+```
+
+Check logs:
+
+```bash
+journalctl --user -u subtrackd.service -f
+```
+
+### Option B: Declarative NixOS / Home Manager Modules
+
+Add `ai-subtrack` to your flake inputs:
+
+```nix
+{
+  inputs.ai-subtrack.url = "path:/path/to/ai-subtrack";
+}
+```
+
+#### Home Manager Module
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.ai-subtrack.homeManagerModules.default ];
+
+  services.subtrack = {
+    enable = true;
+    interval = "15m";
+    useTimer = false; # set true to use a systemd user timer instead of persistent daemon
+    # environmentFile = config.sops.secrets.subtrack-env.path;
+    noctaliaPlugin.enable = true;
+    settings = {
+      openai_cycle_start_day = 19;
+      gcp_billing_mode = "manual";
+      terminal_cmd = "foot -e subtrack -w";
+      colab_gpu_rates = {
+        t4 = 1.9;
+        l4 = 4.8;
+        g4 = 6.5;
+        a100 = 14.0;
+      };
+    };
+  };
+}
+```
+
+#### NixOS Module
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.ai-subtrack.nixosModules.default ];
+
+  services.subtrack = {
+    enable = true;
+    interval = "15m";
+    useTimer = false;
+    noctaliaPlugin.enable = true;
+  };
+}
+```
+
+---
+
+## Repository Layout
+
+```text
+ai-subtrack/
+├── .envrc
+├── .gitignore
+├── go.mod
+├── Makefile
+├── flake.nix
+├── nix/
+│   ├── shells/devshell.nix
+│   ├── apps/{default,sync,tui,lint-noctalia}.nix
+│   └── modules/{nixos,home-manager}.nix
+├── pkgs/
+│   ├── subtrack/
+│   │   ├── cmd/{subtrack,subtrackd}/main.go
+│   │   ├── systemd/{subtrackd.service,subtrackd.timer,subtrackd-sync.service}
+│   │   └── internal/{config,ledger,providers,state,tui}/
+│   └── noctalia-subtrack/
+│       ├── plugin.toml
+│       ├── widget.luau
+│       └── panel.luau
+└── README.md
+```
