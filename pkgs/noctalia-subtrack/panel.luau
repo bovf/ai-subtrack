@@ -408,13 +408,17 @@ local function renderOpenAICard(oai: any, codex: any)
   local badgeBorder = warnBadge and AMBER or BORDER
 
   local leftText = prepaid > 0
-    and string.format("$%.2f left (+$%.2f prepaid)", remaining, prepaid)
+    and string.format("$%.2f left (+$%.2f)", remaining, prepaid)
     or string.format("$%.2f left", remaining)
+
+  local titleText = total < 100
+    and string.format("OpenAI Pro ($%.0f grant)", total)
+    or string.format("OpenAI Pro ($%.0f/mo)", total)
 
   local cardChildren: { any } = {
     ui.row({ justify = "space_between", align = "center", gap = 6 }, {
       ui.label({
-        text = string.format("OpenAI Pro ($%.0f/mo)", total),
+        text = titleText,
         fontSize = 13,
         fontWeight = "semibold",
         color = TEXT_PRIMARY,

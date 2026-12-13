@@ -408,3 +408,42 @@ func TestUsageLimitsPersistenceAndStatus(t *testing.T) {
 		t.Fatalf("expected usage_limits round-trip preserved: %+v", loaded.UsageLimits)
 	}
 }
+
+func TestOpenAIProratedGrantSurvivesLiveCostSyncAndResetsNextCycle(t *testing.T) {
+	dec13 := time.Date(2026, 12, 13, 19, 0, 0, 0, time.UTC)
+	l := ledger.NewDefault(dec13, 25, 1, 1)
+	_ = l.SetClaim("openai_api", true, dec13)
+
+	// Seed real pro-rated cycle grant ($47.00 expiring Dec 25) + $4.48 prepaid balance ($51.48 total).
+	if err := l.SetBalance("openai_api", 47.00, 4.48, dec13); err != nil {
+		t.Fatalf("SetBalance openai_api failed: %v", err)
+	}
+
+	// Live /v1/organization/costs returns $0.00 spend -> must preserve $47.00 grant and $4.48 prepaid!
+	l.ApplyOpenAISpend(0.00, dec13)
+	snap := l.Snapshot(dec13)
+	if snap.Pools.OpenAIAPI.Remaining != 47.00 || snap.Pools.OpenAIAPI.Total != 47.00 || snap.Pools.OpenAIAPI.PrepaidBalanceUSD != 4.48 {
+		t.Fatalf("expected $47/$47 + $4.48 prepaid after $0 sync, got %+v", snap.Pools.OpenAIAPI)
+	}
+
+	// Real API spend of $10.00 deducts from the $47.00 grant -> $37.00 left + $4.48 prepaid.
+	l.ApplyOpenAISpend(10.00, dec13)
+	snap2 := l.Snapshot(dec13)
+	if snap2.Pools.OpenAIAPI.Remaining != 37.00 || snap2.Pools.OpenAIAPI.PrepaidBalanceUSD != 4.48 {
+		t.Fatalf("expected $37/$47 + $4.48 prepaid after $10 spend, got %+v", snap2.Pools.OpenAIAPI)
+	}
+
+	// Spend of $49.00 exhausts the $47.00 grant and spills $2.00 into prepaid -> $0 left + $2.48 prepaid.
+	l.ApplyOpenAISpend(49.00, dec13)
+	snap3 := l.Snapshot(dec13)
+	if snap3.Pools.OpenAIAPI.Remaining != 0 || snap3.Pools.OpenAIAPI.PrepaidBalanceUSD != 2.48 {
+		t.Fatalf("expected $0/$47 + $2.48 prepaid after $49 spend, got %+v", snap3.Pools.OpenAIAPI)
+	}
+
+	// After Dec 25 hard reset: reverts to full $100.00 monthly grant while preserving remaining $2.48 prepaid.
+	dec26 := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+	snap4 := l.Snapshot(dec26)
+	if snap4.Pools.OpenAIAPI.Total != 100.00 || snap4.Pools.OpenAIAPI.Remaining != 100.00 || snap4.Pools.OpenAIAPI.PrepaidBalanceUSD != 2.48 {
+		t.Fatalf("expected full $100/$100 + $2.48 prepaid after Dec 25 reset, got %+v", snap4.Pools.OpenAIAPI)
+	}
+}

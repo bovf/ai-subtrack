@@ -58,6 +58,7 @@ type OpenAILedger struct {
 	CurrentCycleStart     time.Time        `json:"current_cycle_start"`
 	CurrentCycleResetAt   time.Time        `json:"current_cycle_reset_at"`
 	MonthlyGrantUSD       float64          `json:"monthly_grant_usd"`
+	CurrentCycleGrantUSD  float64          `json:"current_cycle_grant_usd,omitempty"`
 	PrepaidBalanceUSD     float64          `json:"prepaid_balance_usd,omitempty"`
 	SpentUSD              float64          `json:"spent_usd"`
 	CycleUsage            OpenAIUsageStats `json:"cycle_usage,omitempty"`
@@ -353,7 +354,12 @@ func (l *Ledger) AdvanceCycles(now time.Time) {
 	oaiStart, oaiReset := CycleBounds(nowUTC, l.OpenAI.CycleStartDay)
 	if l.OpenAI.CurrentCycleResetAt.IsZero() || !nowUTC.Before(l.OpenAI.CurrentCycleResetAt) || !oaiStart.Equal(l.OpenAI.CurrentCycleStart) {
 		if !l.OpenAI.CurrentCycleResetAt.IsZero() && !nowUTC.Before(l.OpenAI.CurrentCycleResetAt) {
+			// Commit any cycle spend that spilled into prepaid credits before resetting.
+			if overflow := l.OpenAI.SpentUSD - l.effectiveOpenAIGrant(); overflow > 0 {
+				l.OpenAI.PrepaidBalanceUSD = round2(math.Max(0, l.OpenAI.PrepaidBalanceUSD-overflow))
+			}
 			l.OpenAI.SpentUSD = 0
+			l.OpenAI.CurrentCycleGrantUSD = 0
 			l.OpenAI.CycleUsage = OpenAIUsageStats{}
 		}
 		l.OpenAI.CurrentCycleStart = oaiStart
@@ -436,14 +442,25 @@ func (l *Ledger) AdvanceCycles(now time.Time) {
 	}
 }
 
+func (l *Ledger) effectiveOpenAIGrant() float64 {
+	if l.OpenAI.CurrentCycleGrantUSD > 0 {
+		return l.OpenAI.CurrentCycleGrantUSD
+	}
+	if l.OpenAI.MonthlyGrantUSD > 0 {
+		return l.OpenAI.MonthlyGrantUSD
+	}
+	return OpenAIMonthlyGrantUSD
+}
+
 // ApplyOpenAISpend sets the observed cumulative spend for the current OpenAI billing cycle.
 func (l *Ledger) ApplyOpenAISpend(spentUSD float64, now time.Time) {
 	l.AdvanceCycles(now)
 	if spentUSD < 0 {
 		spentUSD = 0
 	}
-	if spentUSD > l.OpenAI.MonthlyGrantUSD {
-		spentUSD = l.OpenAI.MonthlyGrantUSD
+	maxSpend := l.effectiveOpenAIGrant() + math.Max(0, l.OpenAI.PrepaidBalanceUSD)
+	if spentUSD > maxSpend {
+		spentUSD = maxSpend
 	}
 	l.OpenAI.SpentUSD = round2(spentUSD)
 }
@@ -730,6 +747,7 @@ func (l *Ledger) SetBalance(pool string, remaining float64, extra float64, now t
 	case "openai_api":
 		if remaining > l.OpenAI.MonthlyGrantUSD {
 			// Overflow above the monthly grant is treated as prepaid balance unless extra was specified.
+			l.OpenAI.CurrentCycleGrantUSD = 0
 			l.OpenAI.SpentUSD = 0
 			if extra > 0 {
 				l.OpenAI.PrepaidBalanceUSD = round2(extra)
@@ -737,10 +755,15 @@ func (l *Ledger) SetBalance(pool string, remaining float64, extra float64, now t
 				l.OpenAI.PrepaidBalanceUSD = round2(remaining - l.OpenAI.MonthlyGrantUSD)
 			}
 		} else {
-			l.OpenAI.SpentUSD = round2(l.OpenAI.MonthlyGrantUSD - remaining)
-			if extra >= 0 {
-				l.OpenAI.PrepaidBalanceUSD = round2(extra)
+			// Anchor this cycle's effective grant to (remaining + live API spend) so subsequent
+			// /v1/organization/costs syncs preserve pro-rated grants and accurately deduct new spend.
+			effective := round2(remaining + l.OpenAI.SpentUSD)
+			if math.Abs(effective-l.OpenAI.MonthlyGrantUSD) < 0.005 {
+				l.OpenAI.CurrentCycleGrantUSD = 0
+			} else {
+				l.OpenAI.CurrentCycleGrantUSD = effective
 			}
+			l.OpenAI.PrepaidBalanceUSD = round2(extra)
 		}
 		return nil
 
@@ -924,13 +947,12 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 	alerts := make([]Alert, 0)
 
 	// ── 1. OpenAI API pool ──────────────────────────────────────────────────
-	oaiTotal := l.OpenAI.MonthlyGrantUSD
-	if oaiTotal <= 0 {
-		oaiTotal = OpenAIMonthlyGrantUSD
-	}
+	oaiTotal := l.effectiveOpenAIGrant()
 	oaiRemaining := round2(clampFloat(oaiTotal-l.OpenAI.SpentUSD, 0, oaiTotal))
 	oaiUsed := round2(oaiTotal - oaiRemaining)
 	oaiUsedPct := round1((oaiUsed / oaiTotal) * 100.0)
+	oaiOverflow := math.Max(0, l.OpenAI.SpentUSD-oaiTotal)
+	oaiPrepaid := round2(math.Max(0, l.OpenAI.PrepaidBalanceUSD-oaiOverflow))
 
 	cycleDur := l.OpenAI.CurrentCycleResetAt.Sub(l.OpenAI.CurrentCycleStart).Hours() / 24.0
 	if cycleDur <= 0 {
@@ -982,7 +1004,7 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 		Label:             "OpenAI API",
 		Remaining:         oaiRemaining,
 		Total:             round2(oaiTotal),
-		PrepaidBalanceUSD: round2(l.OpenAI.PrepaidBalanceUSD),
+		PrepaidBalanceUSD: oaiPrepaid,
 		UsedPct:           oaiUsedPct,
 		PaceTargetUSD:     idealSpend,
 		DailyTargetUSD:    dailyTargetUSD,
