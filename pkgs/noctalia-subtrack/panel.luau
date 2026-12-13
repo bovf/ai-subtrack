@@ -27,7 +27,8 @@ local MONTHS = {
 
 local currentState: any = nil
 local lastError: string? = nil
-local busyMessage: string? = nil
+local isSyncing: boolean = false
+local isClaiming: boolean = false
 
 local function safeNum(v: any, fallback: number): number
   if type(v) == "number" and v == v then
@@ -254,7 +255,9 @@ local function firstAlert(): any
 end
 
 local function renderHeader(syncText: string, stale: boolean)
-  local dotColor = stale and AMBER or EMERALD
+  local badgeText = isSyncing and "Syncing…" or (isClaiming and "Claiming…" or syncText)
+  local badgeWarn = stale or isSyncing or isClaiming
+  local dotColor = badgeWarn and AMBER or EMERALD
   return ui.row({ justify = "space_between", align = "center", gap = 6 }, {
     ui.label({
       text = "AI SUBSCRIPTIONS",
@@ -274,7 +277,7 @@ local function renderHeader(syncText: string, stale: boolean)
         align = "center",
       }, {
         ui.box({ width = 6, height = 6, radius = 3, fill = dotColor }),
-        ui.label({ text = syncText, fontSize = 10, color = stale and AMBER or TEXT_MUTED }),
+        ui.label({ text = badgeText, fontSize = 10, color = badgeWarn and AMBER or TEXT_MUTED }),
       }),
       ui.button({
         glyph = "refresh",
@@ -283,6 +286,7 @@ local function renderHeader(syncText: string, stale: boolean)
         contentAlign = "center",
         width = 28,
         height = 26,
+        enabled = not isSyncing,
         tooltip = "Run subtrack sync",
         onClick = "onRefreshClicked",
       }),
@@ -479,13 +483,14 @@ local function renderClaimDrawer(alert: any)
     }),
     ui.row({ gap = 6, align = "center" }, {
       ui.button({
-        text = claimLabel,
+        text = isClaiming and "Claiming…" or claimLabel,
         glyph = "check",
         glyphSize = 12,
         variant = "primary",
         contentAlign = "center",
         height = 30,
         fontSize = 11,
+        enabled = not isClaiming,
         flexGrow = 1,
         onClick = "onClaimClicked",
       }),
@@ -574,13 +579,14 @@ local function renderFooter()
       onClick = "onOpenTuiClicked",
     }),
     ui.button({
-      text = "Refresh",
+      text = isSyncing and "Syncing…" or "Refresh",
       glyph = "refresh",
       glyphSize = 13,
       fontSize = 12,
       height = 32,
       variant = "outline",
       contentAlign = "center",
+      enabled = not isSyncing,
       flexGrow = 1,
       onClick = "onRefreshClicked",
     }),
@@ -614,14 +620,11 @@ local function render()
         maxLines = 3,
       }),
     }))
-    if busyMessage then
-      table.insert(rootChildren, ui.label({ text = busyMessage, fontSize = 11, color = AMBER }))
-    end
     table.insert(rootChildren, ui.spacer({ flexGrow = 1 }))
     table.insert(rootChildren, renderFooter())
     panel.render(ui.column({
       flexGrow = 1,
-      gap = 10,
+      gap = 8,
       align = "stretch",
     }, rootChildren))
     return
@@ -644,20 +647,12 @@ local function render()
     table.insert(rootChildren, renderStatusCard(oai, colab))
   end
 
-  if busyMessage then
-    table.insert(rootChildren, ui.label({
-      text = busyMessage,
-      fontSize = 10,
-      color = TEXT_MUTED,
-    }))
-  end
-
   table.insert(rootChildren, ui.spacer({ flexGrow = 1 }))
   table.insert(rootChildren, renderFooter())
 
   panel.render(ui.column({
     flexGrow = 1,
-    gap = 10,
+    gap = 8,
     align = "stretch",
   }, rootChildren))
 end
@@ -665,39 +660,54 @@ end
 -- ── Named global UI handlers (compatible with plugin_api = 3) ───────────────
 
 function onRefreshClicked()
-  busyMessage = "Syncing subscription state..."
+  if isSyncing then
+    return
+  end
+  isSyncing = true
   render()
-  noctalia.runAsync("subtrack sync", function(res)
-    if res and res.exitCode == 0 then
-      busyMessage = nil
-    else
-      busyMessage = "Sync failed (is subtrack on PATH?)"
+  local ok = noctalia.runAsync("subtrack sync", function(res)
+    isSyncing = false
+    if not res or res.exitCode ~= 0 then
+      noctalia.notifyError("AI SubTrack", "Sync failed — check subtrack config/logs.")
     end
     loadState()
     bumpSharedRevision()
     render()
   end, 30000)
+  if not ok then
+    isSyncing = false
+    noctalia.notifyError("AI SubTrack", "Could not start subtrack sync.")
+    render()
+  end
 end
 
 function onClaimClicked()
+  if isClaiming then
+    return
+  end
   local alert = firstAlert()
   local poolArg = "openai_api"
   if alert and safeStr(alert.id, "") == "gcp_claim" then
     poolArg = "gcp_credits"
   end
-  busyMessage = "Marking " .. poolArg .. " claimed..."
+  isClaiming = true
   render()
-  noctalia.runAsync("subtrack claim " .. poolArg, function(res)
+  local ok = noctalia.runAsync("subtrack claim " .. poolArg, function(res)
+    isClaiming = false
     if res and res.exitCode == 0 then
-      busyMessage = nil
       noctalia.notify("AI SubTrack", "Marked " .. poolArg .. " as claimed.")
     else
-      busyMessage = "Claim command failed"
+      noctalia.notifyError("AI SubTrack", "Failed to mark " .. poolArg .. " claimed.")
     end
     loadState()
     bumpSharedRevision()
     render()
   end, 15000)
+  if not ok then
+    isClaiming = false
+    noctalia.notifyError("AI SubTrack", "Could not start subtrack claim.")
+    render()
+  end
 end
 
 function onOpenBillingClicked()
@@ -736,7 +746,8 @@ end)
 
 function onOpen(_context)
   noctalia.setUpdateInterval(POLL_MS)
-  busyMessage = nil
+  isSyncing = false
+  isClaiming = false
   loadState()
   render()
 end
