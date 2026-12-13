@@ -1,0 +1,4 @@
+{
+  "settings.icon_only.label": "Icon only in bar",
+  "settings.icon_only.description": "Show only the minimalist AI SubTrack icon in the status bar (full breakdown stays in tooltip and popout panel)."
+}

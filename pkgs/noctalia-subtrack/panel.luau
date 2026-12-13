@@ -271,12 +271,21 @@ local function renderHeader(syncText: string, stale: boolean)
   local badgeText = isSyncing and "Syncing…" or (isClaiming and "Claiming…" or syncText)
   local badgeWarn = stale or isSyncing or isClaiming
   local dotColor = badgeWarn and AMBER or EMERALD
+  local headerIcon = badgeWarn and "icons/subtrack-warn.svg" or (noctalia.isDarkMode() and "icons/subtrack.svg" or "icons/subtrack-light.svg")
   return ui.row({ justify = "space_between", align = "center", gap = 6 }, {
-    ui.label({
-      text = "AI SUBSCRIPTIONS",
-      fontSize = 11,
-      fontWeight = "bold",
-      color = TEXT_MUTED,
+    ui.row({ gap = 6, align = "center" }, {
+      ui.image({
+        path = headerIcon,
+        width = 16,
+        height = 16,
+        fit = "contain",
+      }),
+      ui.label({
+        text = "AI SUBTRACK",
+        fontSize = 11,
+        fontWeight = "bold",
+        color = TEXT_MUTED,
+      }),
     }),
     ui.row({ gap = 5, align = "center" }, {
       ui.row({

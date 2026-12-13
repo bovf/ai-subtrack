@@ -185,22 +185,33 @@ local function isAlertState(data: any): (boolean, string)
   return false, ""
 end
 
+local function iconPathForState(warn: boolean, muted: boolean): string
+  if muted then
+    return "icons/subtrack-muted.svg"
+  end
+  if warn then
+    return "icons/subtrack-warn.svg"
+  end
+  if noctalia.isDarkMode() then
+    return "icons/subtrack.svg"
+  end
+  return "icons/subtrack-light.svg"
+end
+
 local function render()
   local vertical = barWidget.isVertical()
+  local iconOnly = noctalia.getConfig("icon_only") == true
 
   if type(currentState) ~= "table" or type(currentState.pools) ~= "table" then
     barWidget.setTooltip("AI SubTrack · state unavailable (" .. safeStr(lastError, "run subtrack sync") .. ")")
-    if vertical then
-      barWidget.render(ui.column({
-        fill = SURFACE,
-        border = BORDER,
-        borderWidth = 1,
-        radius = 8,
-        padding = 4,
-        align = "center",
-      }, {
-        ui.glyph({ name = "currency-dollar", size = 14, color = TEXT_MUTED }),
-      }))
+    local missingIcon = ui.image({
+      path = iconPathForState(false, true),
+      width = 16,
+      height = 16,
+      fit = "contain",
+    })
+    if vertical or iconOnly then
+      barWidget.render(ui.row({ align = "center", paddingH = 2 }, { missingIcon }))
       return
     end
     barWidget.render(ui.row({
@@ -212,7 +223,7 @@ local function render()
       gap = 5,
       align = "center",
     }, {
-      ui.glyph({ name = "currency-dollar", size = 13, color = TEXT_MUTED }),
+      missingIcon,
       ui.label({ text = "SubTrack · Sync needed", fontSize = 12, color = TEXT_MUTED }),
     }))
     return
@@ -268,8 +279,21 @@ local function render()
   table.insert(tooltipRows, { key = "Status", value = syncLabel })
   barWidget.setTooltip(tooltipRows)
 
+  local oaiWarn = alertActive or safeStr(oai.status, "OK") == "UNDER_BURNING"
+  local barIcon = ui.image({
+    path = iconPathForState(oaiWarn, stale),
+    width = 16,
+    height = 16,
+    fit = "contain",
+    opacity = stale and 0.65 or 1.0,
+  })
+
+  if iconOnly then
+    barWidget.render(ui.row({ align = "center", paddingH = 2 }, { barIcon }))
+    return
+  end
+
   if vertical then
-    local iconColor = alertActive and AMBER or (stale and TEXT_MUTED or EMERALD)
     local pillBorder = alertActive and AMBER or BORDER
     local pillFill = alertActive and AMBER_BG or SURFACE
     barWidget.render(ui.column({
@@ -279,10 +303,10 @@ local function render()
       radius = 8,
       paddingH = 4,
       paddingV = 5,
-      gap = 2,
+      gap = 3,
       align = "center",
     }, {
-      ui.glyph({ name = alertActive and "alert-triangle" or "currency-dollar", size = 14, color = iconColor }),
+      barIcon,
       ui.label({
         text = formatDollarsShort(oaiRem),
         fontSize = 10,
@@ -303,7 +327,7 @@ local function render()
       gap = 5,
       align = "center",
     }, {
-      ui.glyph({ name = "alert-triangle", size = 13, color = AMBER }),
+      barIcon,
       ui.label({
         text = alertText,
         fontSize = 12,
@@ -320,6 +344,7 @@ local function render()
   local ccuLabel = formatCompactCount(colabRem + colabBank, " CCU")
 
   local children: { any } = {
+    barIcon,
     ui.label({ text = oaiLabel, fontSize = 12, fontWeight = "semibold", color = oaiColor }),
     ui.label({ text = "|", fontSize = 11, color = BORDER }),
     ui.label({ text = gcpLabel, fontSize = 12, fontWeight = "medium", color = BLUE }),
