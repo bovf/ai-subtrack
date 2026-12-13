@@ -164,11 +164,14 @@ func TestGCPBigQueryRESTAndSyncOnce(t *testing.T) {
 
 func TestColabCCUInfoXSSIAndCLIParser(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/tun/m/ccu-info" {
-			t.Errorf("unexpected path: %s", r.URL.Path)
+		if r.URL.Path != "/tun/m/ccu-info" || r.URL.Query().Get("authuser") != "0" {
+			t.Errorf("unexpected path/query: %s?%s", r.URL.Path, r.URL.RawQuery)
 		}
 		if r.Header.Get("Authorization") != "Bearer ya29.colab-token" {
 			t.Errorf("unexpected auth header: %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("X-Colab-Tunnel") != "Google" || r.Header.Get("X-Colab-Client-Agent") != "colab-cli" {
+			t.Errorf("missing required colab headers: tunnel=%q agent=%q", r.Header.Get("X-Colab-Tunnel"), r.Header.Get("X-Colab-Client-Agent"))
 		}
 		// Real Colab endpoint prepends Google's XSSI protection prefix.
 		_, _ = w.Write([]byte(")]}'\n{\"currentBalance\": 4840.5, \"consumptionRateHourly\": 14.0, \"assignmentsCount\": 1}"))

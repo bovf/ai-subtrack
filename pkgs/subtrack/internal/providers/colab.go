@@ -105,12 +105,14 @@ func (c *ColabClient) fetchViaHTTP(ctx context.Context, bearerToken string) (Col
 		baseURL = defaultColabBaseURL
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/tun/m/ccu-info", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/tun/m/ccu-info?authuser=0", nil)
 	if err != nil {
 		return ColabBalanceResult{Mode: c.Mode, Configured: true}, fmt.Errorf("build colab ccu-info request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken)
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Colab-Tunnel", "Google")
+	req.Header.Set("X-Colab-Client-Agent", "colab-cli")
 	req.Header.Set("User-Agent", "ai-subtrack/1.1")
 
 	resp, err := httpClient.Do(req)

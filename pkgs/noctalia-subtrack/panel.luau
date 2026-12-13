@@ -709,7 +709,7 @@ local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any, planLim
                 local cd = formatCountdown(w.reset_at)
                 if cd ~= "" then
                   local shortKey = wLbl == "Weekly" and "7d" or wLbl
-                  table.insert(resetNotes, shortKey .. " " .. cd)
+                  table.insert(resetNotes, shortKey .. ": " .. cd)
                 end
                 table.insert(miniCols, ui.column({ gap = 3, flexGrow = 1, align = "stretch" }, {
                   ui.row({ justify = "space_between", align = "center" }, {
@@ -727,7 +727,7 @@ local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any, planLim
               end
             end
 
-            local rightNote = #resetNotes > 0 and ("Resets " .. table.concat(resetNotes, " · ")) or "Full quota"
+            local rightNote = #resetNotes > 0 and table.concat(resetNotes, " · ") or "Full quota"
             table.insert(cardChildren, ui.column({ gap = 4, align = "stretch" }, {
               ui.row({ justify = "space_between", align = "center", gap = 6 }, {
                 ui.label({ text = gName, fontSize = 11, fontWeight = "medium", color = TEXT_PRIMARY }),
