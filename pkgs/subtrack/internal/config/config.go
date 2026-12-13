@@ -22,6 +22,8 @@ const (
 	DefaultColabMonthlyGrant    = 2000.0
 	DefaultGoogleAIMonthlyGrant = 25000.0
 	DefaultGoogleAIPlanSyncMode = "auto"
+	DefaultBridgeAddr           = "127.0.0.1:47821"
+	DefaultFlowURL              = "https://labs.google/fx/tools/flow"
 	DefaultTerminalCmd          = "foot -e subtrack -w"
 )
 
@@ -77,6 +79,11 @@ type Config struct {
 	GoogleAIPlanSyncMode     string
 	AgyBin                   string
 
+	BridgeAddr  string
+	BridgeToken string
+	FlowURL     string
+	BrowserCmd  string
+
 	TerminalCmd string
 	Bar         BarConfig
 }
@@ -109,6 +116,8 @@ func Default() Config {
 		GoogleAICycleStartDay:    1,
 		GoogleAIMonthlyGrantCred: DefaultGoogleAIMonthlyGrant,
 		GoogleAIPlanSyncMode:     DefaultGoogleAIPlanSyncMode,
+		BridgeAddr:               DefaultBridgeAddr,
+		FlowURL:                  DefaultFlowURL,
 		TerminalCmd:              DefaultTerminalCmd,
 		Bar:                      DefaultBarConfig(),
 	}
@@ -222,6 +231,18 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("SUBTRACK_AGY_BIN")); v != "" {
 		cfg.AgyBin = v
 	}
+	if v, ok := os.LookupEnv("SUBTRACK_BRIDGE_ADDR"); ok {
+		cfg.BridgeAddr = strings.TrimSpace(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("SUBTRACK_BRIDGE_TOKEN")); v != "" {
+		cfg.BridgeToken = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SUBTRACK_FLOW_URL")); v != "" {
+		cfg.FlowURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SUBTRACK_BROWSER_CMD")); v != "" {
+		cfg.BrowserCmd = v
+	}
 	if v := strings.TrimSpace(os.Getenv("SUBTRACK_TERMINAL_CMD")); v != "" {
 		cfg.TerminalCmd = v
 	}
@@ -297,6 +318,9 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.OpenAIBaseURL) == "" {
 		c.OpenAIBaseURL = DefaultOpenAIBaseURL
 	}
+	if strings.TrimSpace(c.FlowURL) == "" {
+		c.FlowURL = DefaultFlowURL
+	}
 	if strings.TrimSpace(c.TerminalCmd) == "" {
 		c.TerminalCmd = DefaultTerminalCmd
 	}
@@ -340,6 +364,11 @@ google_ai_monthly_credits = 25000
 
 # Google AI Ultra / Antigravity plan quota limits ("auto" polls agy usage --json or Cloud Code API)
 google_ai_plan_sync_mode = "auto"
+
+# Localhost browser bridge for 1-click Flow AI Credits & billing sync (works with any $BROWSER)
+bridge_addr = "127.0.0.1:47821"
+flow_url = "https://labs.google/fx/tools/flow"
+browser_cmd = ""
 
 # Command used by Noctalia Shell to launch the watch TUI
 terminal_cmd = "foot -e subtrack -w"
@@ -513,6 +542,30 @@ func ParseTOML(content string, cfg *Config) error {
 				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
 			}
 			cfg.AgyBin = strings.TrimSpace(s)
+		case "bridge_addr", "bridge.addr":
+			s, err := parseTOMLString(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.BridgeAddr = strings.TrimSpace(s)
+		case "bridge_token", "bridge.token":
+			s, err := parseTOMLString(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.BridgeToken = strings.TrimSpace(s)
+		case "flow_url", "bridge.flow_url":
+			s, err := parseTOMLString(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.FlowURL = strings.TrimSpace(s)
+		case "browser_cmd", "bridge.browser_cmd":
+			s, err := parseTOMLString(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.BrowserCmd = strings.TrimSpace(s)
 		case "terminal_cmd":
 			s, err := parseTOMLString(rawVal)
 			if err != nil {

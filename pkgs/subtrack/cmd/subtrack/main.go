@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/local/ai-subtrack/pkgs/subtrack/internal/bridge"
 	"github.com/local/ai-subtrack/pkgs/subtrack/internal/config"
 	"github.com/local/ai-subtrack/pkgs/subtrack/internal/ledger"
 	"github.com/local/ai-subtrack/pkgs/subtrack/internal/providers"
@@ -19,7 +20,7 @@ import (
 	"github.com/local/ai-subtrack/pkgs/subtrack/internal/tui"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -96,6 +97,8 @@ func run(args []string) error {
 	switch rest[0] {
 	case "sync":
 		return runSync(cfg, ledgerPath, statePath)
+	case "sync-flow":
+		return runSyncFlow(cfg, configPath, ledgerPath, statePath, rest[1:])
 	case "claim":
 		return runClaim(cfg, ledgerPath, statePath, rest[1:])
 	case "log-colab":
@@ -196,6 +199,123 @@ func runSync(cfg config.Config, ledgerPath, statePath string) error {
 		extra,
 	)
 	return nil
+}
+
+func runSyncFlow(cfg config.Config, configPath, ledgerPath, statePath string, args []string) error {
+	fs := flag.NewFlagSet("sync-flow", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		timeoutSec int
+		syncOpenAI bool
+		noWait     bool
+	)
+	fs.IntVar(&timeoutSec, "timeout", 35, "seconds to wait for browser bridge response")
+	fs.BoolVar(&syncOpenAI, "openai", false, "sync OpenAI billing credit grants instead of Google Flow")
+	fs.BoolVar(&noWait, "no-wait", false, "open browser tab and exit immediately without waiting")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if timeoutSec < 5 {
+		timeoutSec = 5
+	}
+
+	targetBase := cfg.FlowURL
+	wantKind := "google_ai_credits"
+	if syncOpenAI {
+		targetBase = ledger.OpenAIBillingURL
+		wantKind = "openai_api"
+	}
+	targetURL, err := bridge.AppendSyncQuery(targetBase)
+	if err != nil {
+		return err
+	}
+
+	bridgeAddr := strings.TrimSpace(cfg.BridgeAddr)
+	if bridgeAddr == "" {
+		bridgeAddr = config.DefaultBridgeAddr
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	var prevUpdated time.Time
+	if cur, err := state.LoadState(statePath); err == nil {
+		prevUpdated = cur.UpdatedAt
+	}
+
+	var tempSrv *bridge.Server
+	updateCh := make(chan ledger.StateSnapshot, 1)
+	if !bridge.CheckHealth(ctx, bridgeAddr) {
+		srv, sErr := bridge.Start(bridge.Options{
+			Addr:       bridgeAddr,
+			Token:      cfg.BridgeToken,
+			ConfigPath: configPath,
+			LedgerPath: ledgerPath,
+			StatePath:  statePath,
+			OnUpdate: func(kind string, snap ledger.StateSnapshot) {
+				if kind == wantKind {
+					select {
+					case updateCh <- snap:
+					default:
+					}
+				}
+			},
+		})
+		if sErr != nil {
+			return fmt.Errorf("start temporary bridge on %s: %w", bridgeAddr, sErr)
+		}
+		tempSrv = srv
+		defer func() {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = tempSrv.Close(shutCtx)
+			shutCancel()
+		}()
+	}
+
+	fmt.Printf("Opening %s in browser...\n", targetURL)
+	if err := tui.OpenBrowserURL(cfg.BrowserCmd, targetURL); err != nil {
+		return fmt.Errorf("launch browser: %w", err)
+	}
+	if noWait {
+		return nil
+	}
+
+	if tempSrv != nil {
+		select {
+		case snap := <-updateCh:
+			printBridgeSyncResult(wantKind, snap)
+			return nil
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for browser bridge (install pkgs/subtrack-bridge/extension or http://%s/v1/bridge/install/subtrack-bridge.user.js)", bridgeAddr)
+		}
+	}
+
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for browser bridge push (install pkgs/subtrack-bridge/extension or http://%s/v1/bridge/install/subtrack-bridge.user.js)", bridgeAddr)
+		case <-ticker.C:
+			snap, err := state.LoadState(statePath)
+			if err == nil && snap.UpdatedAt.After(prevUpdated) {
+				printBridgeSyncResult(wantKind, snap)
+				return nil
+			}
+		}
+	}
+}
+
+func printBridgeSyncResult(kind string, snap ledger.StateSnapshot) {
+	if kind == "openai_api" {
+		oai := snap.Pools.OpenAIAPI
+		fmt.Printf("Synced OpenAI API credits via browser bridge: $%.2f / $%.2f (+$%.2f prepaid)\n",
+			oai.Remaining, oai.Total, oai.PrepaidBalanceUSD)
+		return
+	}
+	ai := snap.Pools.GoogleAICredits
+	fmt.Printf("Synced Google AI Credits (Flow) via browser bridge: %d / %d (+%d top-up)\n",
+		ai.Remaining, ai.Total, ai.TopUpCredits)
 }
 
 func runClaim(cfg config.Config, ledgerPath, statePath string, args []string) error {
@@ -664,6 +784,9 @@ func runWatch(cfg config.Config, ledgerPath, statePath string) error {
 		Out:          os.Stdout,
 		TickInterval: time.Second,
 		GPURates:     cfg.ColabGPURates,
+		OnOpenURL: func(u string) error {
+			return tui.OpenBrowserURL(cfg.BrowserCmd, u)
+		},
 		LoadSnapshot: func() (ledger.StateSnapshot, error) {
 			return loadOrInitState(cfg, ledgerPath, statePath, time.Now())
 		},
@@ -752,6 +875,7 @@ Usage:
   subtrack [flags]                                     Print plain Markdown/ASCII status table and exit
   subtrack -w                                          Launch live-refreshing watch TUI (1s tick)
   subtrack sync                                        Run one immediate poll cycle and update state.json
+  subtrack sync-flow [--openai]                        Open Flow/OpenAI in $BROWSER and capture live balance via bridge
   subtrack claim <openai_api|gcp_credits>              Mark a subscription credit grant as claimed
   subtrack log-colab <gpu> <hours>                     Deduct Colab CCUs FIFO (t4, l4, g4, a100)
   subtrack log-gcp <usd>                               Deduct GCP Ultra credits FIFO (manual billing mode)

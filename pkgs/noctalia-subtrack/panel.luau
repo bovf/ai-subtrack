@@ -33,6 +33,7 @@ local MONTHS = {
 local currentState: any = nil
 local lastError: string? = nil
 local isSyncing: boolean = false
+local isSyncingFlow: boolean = false
 local isClaiming: boolean = false
 
 local function safeNum(v: any, fallback: number): number
@@ -333,8 +334,8 @@ local function firstAlert(): any
 end
 
 local function renderHeader(syncText: string, stale: boolean)
-  local badgeText = isSyncing and "Syncing…" or (isClaiming and "Claiming…" or syncText)
-  local badgeWarn = stale or isSyncing or isClaiming
+  local badgeText = isSyncing and "Syncing…" or (isSyncingFlow and "Syncing Flow…" or (isClaiming and "Claiming…" or syncText))
+  local badgeWarn = stale or isSyncing or isSyncingFlow or isClaiming
   local dotColor = badgeWarn and AMBER or EMERALD
   local headerIcon = badgeWarn and "icons/subtrack-warn.svg" or (noctalia.isDarkMode() and "icons/subtrack.svg" or "icons/subtrack-light.svg")
   return ui.row({ justify = "space_between", align = "center", gap = 6 }, {
@@ -665,10 +666,26 @@ local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any, planLim
         height = 6,
         radius = 3,
       }),
-      ui.label({
-        text = aiSub,
-        fontSize = 10,
-        color = TEXT_MUTED,
+      ui.row({ justify = "space_between", align = "center", gap = 4 }, {
+        ui.label({
+          text = aiSub,
+          fontSize = 10,
+          color = TEXT_MUTED,
+          flexGrow = 1,
+          maxLines = 1,
+        }),
+        ui.button({
+          text = isSyncingFlow and "Sync…" or "Sync",
+          glyph = "refresh",
+          glyphSize = 10,
+          fontSize = 10,
+          height = 20,
+          variant = "ghost",
+          contentAlign = "center",
+          enabled = not isSyncingFlow,
+          tooltip = "Open Google Flow in $BROWSER and capture live AI Credits via local bridge",
+          onClick = "onSyncFlowClicked",
+        }),
       }),
     }))
   end
@@ -1018,6 +1035,30 @@ function onRefreshClicked()
   end
 end
 
+function onSyncFlowClicked()
+  if isSyncingFlow then
+    return
+  end
+  isSyncingFlow = true
+  render()
+  local ok = noctalia.runAsync("subtrack sync-flow --timeout 35", function(res)
+    isSyncingFlow = false
+    loadState()
+    bumpSharedRevision()
+    if res and res.exitCode == 0 then
+      noctalia.notify("AI SubTrack", "Synced Flow AI Credits via browser bridge.")
+    else
+      noctalia.notifyError("AI SubTrack", "Flow sync timed out — install the browser bridge in Settings.")
+    end
+    render()
+  end, 40000)
+  if not ok then
+    isSyncingFlow = false
+    noctalia.notifyError("AI SubTrack", "Could not start subtrack sync-flow.")
+    render()
+  end
+end
+
 function onClaimClicked()
   if isClaiming then
     return
@@ -1088,6 +1129,7 @@ end)
 function onOpen(_context)
   noctalia.setUpdateInterval(POLL_MS)
   isSyncing = false
+  isSyncingFlow = false
   isClaiming = false
   loadState()
   render()

@@ -115,12 +115,37 @@
             };
           };
 
+          subtrack-bridge = pkgs.stdenvNoCC.mkDerivation {
+            pname = "subtrack-bridge";
+            version = "1.0.0";
+            src = ./pkgs/subtrack-bridge;
+            dontBuild = true;
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/share/subtrack-bridge/chromium" "$out/share/subtrack-bridge/firefox"
+              install -Dm644 subtrack-bridge.user.js "$out/share/subtrack-bridge/subtrack-bridge.user.js"
+              install -Dm644 README.md "$out/share/subtrack-bridge/README.md"
+              cp extension/manifest.json extension/inject.js extension/content.js extension/background.js \
+                "$out/share/subtrack-bridge/chromium/"
+              cp extension/inject.js extension/content.js extension/background.js \
+                "$out/share/subtrack-bridge/firefox/"
+              cp extension/manifest.firefox.json "$out/share/subtrack-bridge/firefox/manifest.json"
+              runHook postInstall
+            '';
+            meta = with lib; {
+              description = "Cross-browser WebExtension and Userscript bridge for ai-subtrack";
+              license = licenses.mit;
+              platforms = platforms.linux;
+            };
+          };
+
           default = pkgs.symlinkJoin {
             name = "ai-subtrack-1.0.0";
             paths = [
               subtrack
               subtrackd
               noctalia-subtrack
+              subtrack-bridge
             ];
             meta.mainProgram = "subtrack";
           };
@@ -131,6 +156,7 @@
             subtrack
             subtrackd
             noctalia-subtrack
+            subtrack-bridge
             ;
         };
     in

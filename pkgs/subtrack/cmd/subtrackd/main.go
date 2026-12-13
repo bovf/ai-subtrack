@@ -9,14 +9,16 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/local/ai-subtrack/pkgs/subtrack/internal/bridge"
 	"github.com/local/ai-subtrack/pkgs/subtrack/internal/config"
 	"github.com/local/ai-subtrack/pkgs/subtrack/internal/providers"
 )
 
-const version = "1.0.0"
+const version = "1.2.0"
 
 func main() {
 	var (
@@ -53,6 +55,7 @@ func main() {
 	defer stop()
 
 	logger := log.New(os.Stdout, "subtrackd: ", log.LstdFlags)
+	var stateMu sync.Mutex
 
 	runCycle := func() error {
 		cfg, err := config.Load(configPath)
@@ -68,7 +71,9 @@ func main() {
 		cycleCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 
+		stateMu.Lock()
 		summary, err := providers.SyncOnce(cycleCtx, cfg, ledgerPath, statePath, time.Now())
+		stateMu.Unlock()
 		if err != nil {
 			return err
 		}
@@ -95,6 +100,28 @@ func main() {
 		return
 	}
 
+	// Start the loopback-only browser bridge (127.0.0.1:47821 by default) for passive & 1-click Flow/OpenAI sync.
+	var bridgeSrv *bridge.Server
+	if cfg, cfgErr := config.Load(configPath); cfgErr == nil && strings.TrimSpace(cfg.BridgeAddr) != "" {
+		if lp, sp, pErr := resolvePaths(stateDir); pErr == nil {
+			srv, bErr := bridge.Start(bridge.Options{
+				Addr:       cfg.BridgeAddr,
+				Token:      cfg.BridgeToken,
+				ConfigPath: configPath,
+				LedgerPath: lp,
+				StatePath:  sp,
+				Lock:       &stateMu,
+				Logf:       logger.Printf,
+			})
+			if bErr != nil {
+				logger.Printf("warning: local bridge disabled (%v)", bErr)
+			} else {
+				bridgeSrv = srv
+				logger.Printf("local browser bridge listening on http://%s", srv.Addr())
+			}
+		}
+	}
+
 	logger.Printf("daemon started (interval=%s)", interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -103,6 +130,11 @@ func main() {
 		select {
 		case <-ctx.Done():
 			logger.Printf("received signal, shutting down cleanly")
+			if bridgeSrv != nil {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = bridgeSrv.Close(shutCtx)
+				shutCancel()
+			}
 			return
 		case <-ticker.C:
 			if err := runCycle(); err != nil {

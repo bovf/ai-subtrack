@@ -472,11 +472,62 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 	}
 }
 
-// OpenExternalURL launches xdg-open detached for the given URL.
+// OpenExternalURL launches the user's preferred browser ($BROWSER or xdg-open) detached for targetURL.
 func OpenExternalURL(targetURL string) error {
+	return OpenBrowserURL("", targetURL)
+}
+
+// OpenBrowserURL launches targetURL using (in order):
+//  1. explicit browserCmd (from config.toml `browser_cmd`),
+//  2. $BROWSER environment variable (supporting POSIX colon-separated lists and optional %s),
+//  3. xdg-open fallback.
+func OpenBrowserURL(browserCmd, targetURL string) error {
 	if !strings.HasPrefix(targetURL, "https://") && !strings.HasPrefix(targetURL, "http://") {
 		return fmt.Errorf("refusing non-http URL %q", targetURL)
 	}
+
+	candidates := make([]string, 0, 4)
+	if s := strings.TrimSpace(browserCmd); s != "" {
+		candidates = append(candidates, s)
+	}
+	if envBrowser := strings.TrimSpace(os.Getenv("BROWSER")); envBrowser != "" {
+		for _, entry := range strings.Split(envBrowser, ":") {
+			if e := strings.TrimSpace(entry); e != "" {
+				candidates = append(candidates, e)
+			}
+		}
+	}
+
+	for _, cand := range candidates {
+		fields := strings.Fields(cand)
+		if len(fields) == 0 {
+			continue
+		}
+		bin, err := exec.LookPath(fields[0])
+		if err != nil {
+			continue
+		}
+		args := make([]string, 0, len(fields))
+		replaced := false
+		for _, arg := range fields[1:] {
+			if strings.Contains(arg, "%s") {
+				args = append(args, strings.ReplaceAll(arg, "%s", targetURL))
+				replaced = true
+			} else {
+				args = append(args, arg)
+			}
+		}
+		if !replaced {
+			args = append(args, targetURL)
+		}
+		cmd := exec.Command(bin, args...)
+		cmd.Stdout = io.Discard
+		cmd.Stderr = io.Discard
+		if err := cmd.Start(); err == nil {
+			return nil
+		}
+	}
+
 	cmd := exec.Command("xdg-open", targetURL)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard

@@ -58,6 +58,10 @@ local googleAiCycleDay = "1"
 local googleAiMonthlyCredits = "25000"
 local googleAiPlanSyncMode = "auto"
 local agyBin = ""
+local bridgeAddr = "127.0.0.1:47821"
+local bridgeToken = ""
+local flowUrl = "https://labs.google/fx/tools/flow"
+local browserCmd = ""
 local terminalCmd = "foot -e subtrack -w"
 local barShowCodex = true
 local barShowGemini = true
@@ -166,6 +170,10 @@ local function resetDefaults()
   googleAiMonthlyCredits = "25000"
   googleAiPlanSyncMode = "auto"
   agyBin = ""
+  bridgeAddr = "127.0.0.1:47821"
+  bridgeToken = ""
+  flowUrl = "https://labs.google/fx/tools/flow"
+  browserCmd = ""
   terminalCmd = "foot -e subtrack -w"
   barShowCodex = true
   barShowGemini = true
@@ -368,6 +376,15 @@ local function loadConfigFromDisk()
               googleAiPlanSyncMode = (m == "off") and "off" or "auto"
             elseif full == "agy_bin" or full == "google_ai.agy_bin" then
               agyBin = trim(unquoteTomlString(val) or "")
+            elseif full == "bridge_addr" or full == "bridge.addr" then
+              bridgeAddr = trim(unquoteTomlString(val) or "")
+            elseif full == "bridge_token" or full == "bridge.token" then
+              bridgeToken = trim(unquoteTomlString(val) or "")
+            elseif full == "flow_url" or full == "bridge.flow_url" then
+              local s = trim(unquoteTomlString(val) or "")
+              if s ~= "" then flowUrl = s end
+            elseif full == "browser_cmd" or full == "bridge.browser_cmd" then
+              browserCmd = trim(unquoteTomlString(val) or "")
             elseif full == "terminal_cmd" then
               local s = trim(unquoteTomlString(val) or "")
               if s ~= "" then terminalCmd = s end
@@ -458,6 +475,14 @@ local function buildConfigToml(): (string?, string?)
   if trim(agyBin) ~= "" then
     table.insert(lines, "agy_bin = " .. quoteTomlString(trim(agyBin)))
   end
+  table.insert(lines, "")
+  table.insert(lines, "# Localhost browser bridge for 1-click Flow AI Credits & OpenAI grant sync")
+  table.insert(lines, "bridge_addr = " .. quoteTomlString(trim(bridgeAddr)))
+  if trim(bridgeToken) ~= "" then
+    table.insert(lines, "bridge_token = " .. quoteTomlString(trim(bridgeToken)))
+  end
+  table.insert(lines, "flow_url = " .. quoteTomlString(trim(flowUrl) ~= "" and trim(flowUrl) or "https://labs.google/fx/tools/flow"))
+  table.insert(lines, "browser_cmd = " .. quoteTomlString(trim(browserCmd)))
   table.insert(lines, "")
   table.insert(lines, "# Command used by Noctalia Shell to launch the watch TUI")
   table.insert(lines, "terminal_cmd = " .. quoteTomlString(term))
@@ -752,6 +777,43 @@ local function render()
         "onLoginGcpClicked",
         "onLogoutGcpClicked"
       ),
+      ui.separator({ color = BORDER, thickness = 1 }),
+      ui.row({ justify = "space_between", align = "center", gap = 8 }, {
+        ui.column({ gap = 2, flexGrow = 1 }, {
+          ui.row({ gap = 6, align = "center" }, {
+            ui.box({ width = 7, height = 7, radius = 4, fill = trim(bridgeAddr) ~= "" and EMERALD or TEXT_MUTED }),
+            ui.label({ text = "Browser Bridge (Flow & OAI)", fontSize = 11, fontWeight = "semibold", color = TEXT_PRIMARY }),
+          }),
+          ui.label({
+            text = "Works in any $BROWSER (Userscript or unpacked extension)",
+            fontSize = 10,
+            color = TEXT_MUTED,
+            maxLines = 2,
+          }),
+        }),
+        ui.row({ gap = 5, align = "center" }, {
+          ui.button({
+            text = "Install",
+            glyph = "external-link",
+            glyphSize = 11,
+            fontSize = 10,
+            height = 28,
+            variant = "outline",
+            contentAlign = "center",
+            tooltip = "Open 1-click userscript install URL in $BROWSER (Violentmonkey/Tampermonkey)",
+            onClick = "onInstallBridgeUserscript",
+          }),
+          ui.button({
+            text = "Sync Flow",
+            fontSize = 10,
+            height = 28,
+            variant = "primary",
+            contentAlign = "center",
+            tooltip = "Open Google Flow in $BROWSER and capture live AI Credits",
+            onClick = "onSyncFlowFromSettings",
+          }),
+        }),
+      }),
     }),
 
     -- Card 1: OpenAI Pro
@@ -864,7 +926,7 @@ local function render()
       align = "stretch",
     }, gcpCardChildren),
 
-    -- Card 3: Terminal
+    -- Card 4: Terminal & Browser Launchers
     ui.column({
       fill = CARD_BG,
       border = BORDER,
@@ -874,7 +936,7 @@ local function render()
       gap = 8,
       align = "stretch",
     }, {
-      ui.label({ text = "Watch TUI Launcher", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
+      ui.label({ text = "Launchers (TUI & $BROWSER)", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
       fieldLabel("Terminal Command", "used by [TUI]"),
       ui.input({
         key = "term-cmd-" .. tostring(formRev),
@@ -883,6 +945,16 @@ local function render()
         fontSize = 12,
         controlSize = "sm",
         onChange = "onTerminalCmdChanged",
+        onSubmit = "onSaveClicked",
+      }),
+      fieldLabel("Browser Command", "blank = $BROWSER / xdg-open"),
+      ui.input({
+        key = "browser-cmd-" .. tostring(formRev),
+        value = browserCmd,
+        placeholder = "auto ($BROWSER or xdg-open; e.g. brave / firefox)",
+        fontSize = 12,
+        controlSize = "sm",
+        onChange = "onBrowserCmdChanged",
         onSubmit = "onSaveClicked",
       }),
     }),
@@ -1119,6 +1191,32 @@ end
 function onTerminalCmdChanged(val)
   terminalCmd = val or ""
   statusError = nil
+end
+
+function onBrowserCmdChanged(val)
+  browserCmd = val or ""
+  statusError = nil
+end
+
+function onInstallBridgeUserscript()
+  local addr = trim(bridgeAddr) ~= "" and trim(bridgeAddr) or "127.0.0.1:47821"
+  openExternalUrl("http://" .. addr .. "/v1/bridge/install/subtrack-bridge.user.js")
+end
+
+function onSyncFlowFromSettings()
+  statusError = nil
+  statusInfo = "Opening Google Flow in $BROWSER — waiting for bridge sync..."
+  render()
+  noctalia.runAsync("subtrack sync-flow --timeout 35", function(res)
+    if res and res.exitCode == 0 then
+      statusInfo = "Synced Google AI Credits via browser bridge."
+      bumpSharedRevision()
+    else
+      statusInfo = nil
+      statusError = "Flow sync timed out — install the Userscript or unpacked extension first."
+    end
+    render()
+  end, 40000)
 end
 
 function onOpenOpenAIAdminKeys()
