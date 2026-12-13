@@ -926,7 +926,7 @@ func runSetupGCPBQ(cfg config.Config, args []string, globalJSON bool) error {
 		fmt.Printf("  [i] Expected export table: %s\n", res.ExpectedTable)
 	}
 	fmt.Printf("  [!] Final step (1 toggle in Google Cloud Console): %s\n", res.ConsoleURL)
-	fmt.Printf("      Click 'Edit settings' under Standard usage cost -> select '%s' -> Save.\n", res.DatasetID)
+	fmt.Printf("      Click 'Enable standard export' under Standard usage cost -> select '%s' -> Save.\n", res.DatasetID)
 	return nil
 }
 

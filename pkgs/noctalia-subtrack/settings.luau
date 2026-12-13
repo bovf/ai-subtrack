@@ -727,7 +727,7 @@ local function render()
         variant = "outline",
         contentAlign = "center",
         enabled = (not settingUpBq) and (not discoveringBq),
-        tooltip = "Automatically enable bigquery.googleapis.com, create billing_export dataset, prefill table name, and open the 1-toggle GCP Billing Export page",
+        tooltip = "Enable bigquery.googleapis.com, create billing_export dataset, prefill table, and open GCP Billing Export (click 'Enable standard export')",
         onClick = "onSetupGcpBq",
       }),
     }))
@@ -1278,7 +1278,7 @@ function onSetupGcpBq()
         statusInfo = "Already configured! Detected: " .. expected
       else
         local ds = type(decoded.dataset_id) == "string" and trim(decoded.dataset_id) or "billing_export"
-        statusInfo = "BigQuery API & dataset '" .. ds .. "' ready! Select '" .. ds .. "' in the opened GCP page -> Save, then Save & Sync here."
+        statusInfo = "BigQuery API & dataset '" .. ds .. "' ready! Click 'Enable standard export' -> select '" .. ds .. "' -> Save, then Save & Sync here."
       end
     else
       statusInfo = nil
