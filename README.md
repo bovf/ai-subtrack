@@ -18,6 +18,13 @@ Track monthly AI subscription credits, burn pace, and FIFO expiration windows fo
 | `colab_ccu` | Google AI Ultra ($99.99/mo) | `2,000 CCU / mo` | **90-day FIFO** (`rollover: true`, up to ~6,000 CCU banked) | Log sessions with `subtrack log-colab <gpu> <hours>` (`t4: 1.9`, `l4: 4.8`, `g4: 6.5`, `a100: 14.0` CCU/hr, configurable). |
 | `google_ai_credits` | Google AI Ultra ($99.99/mo) | `25,000 AI Credits / mo` (configurable) | **Hard monthly reset** + non-expiring top-up | Tracks Flow / Whisk / Veo AI Credits (`subtrack log-ai-credits <n>`); deducts monthly allotment first, then top-up credits. |
 
+### Subscription Usage Limits (`usage_limits`)
+
+| Provider | Subscription | Windows Tracked | Auth / Auto-Discovery |
+| --- | --- | --- | --- |
+| `codex` | ChatGPT Pro / Pro Lite / Plus | 5-hour session, 7-day weekly, Code Review (`GET https://chatgpt.com/backend-api/wham/usage`) | Auto-discovers `CODEX_ACCESS_TOKEN`, `~/.config/subtrack/auth/codex.json` (`subtrack login codex`), `~/.codex/auth.json` (read-only), or `~/.pi/agent/auth.json` (read-only). |
+| `google_ai_plan` | Google AI Ultra / Antigravity | Model groups (`Gemini Models`, `Claude & GPT`) with 5-hour & weekly reset countdowns | Automatically polls `agy usage --json` (Antigravity CLI), with optional fallback to `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`. |
+
 ---
 
 ## 1. NixOS Development Environment (`direnv` / `nix develop`)
@@ -129,11 +136,13 @@ subtrack --json
 #   [r] force sync now      [o] open billing   [q] quit
 subtrack -w
 
-# OAuth sign-in for automatic Google Colab & Google Cloud (BigQuery) polling
+# OAuth / CLI sign-in for Codex, Google AI Plan, Google Colab & Google Cloud (BigQuery)
+subtrack login codex
+subtrack login google-ai
 subtrack login colab
 subtrack login gcp
 subtrack auth-status
-subtrack logout colab
+subtrack logout codex
 
 # Mutations (all atomically rewrite ~/.local/state/subtrack/state.json immediately)
 subtrack sync

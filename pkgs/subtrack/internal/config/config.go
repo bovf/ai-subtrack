@@ -14,11 +14,14 @@ const (
 	DefaultOpenAIBaseURL        = "https://api.openai.com"
 	DefaultOpenAICycleStartDay  = 1
 	DefaultOpenAIMonthlyGrant   = 100.00
+	DefaultCodexSyncMode        = "auto"
+	DefaultCodexBaseURL         = "https://chatgpt.com"
 	DefaultGCPBillingMode       = "manual"
 	DefaultGCPMonthlyGrant      = 40.00
 	DefaultColabSyncMode        = "auto"
 	DefaultColabMonthlyGrant    = 2000.0
 	DefaultGoogleAIMonthlyGrant = 25000.0
+	DefaultGoogleAIPlanSyncMode = "auto"
 	DefaultTerminalCmd          = "foot -e subtrack -w"
 )
 
@@ -29,6 +32,9 @@ type Config struct {
 	OpenAICycleStartDay   int
 	OpenAIMonthlyGrantUSD float64
 	OpenAIBaseURL         string
+
+	CodexSyncMode string
+	CodexBaseURL  string
 
 	GCPBillingMode     string
 	GCPBQTable         string
@@ -42,6 +48,8 @@ type Config struct {
 
 	GoogleAICycleStartDay    int
 	GoogleAIMonthlyGrantCred float64
+	GoogleAIPlanSyncMode     string
+	AgyBin                   string
 
 	TerminalCmd string
 }
@@ -62,6 +70,8 @@ func Default() Config {
 		OpenAICycleStartDay:      DefaultOpenAICycleStartDay,
 		OpenAIMonthlyGrantUSD:    DefaultOpenAIMonthlyGrant,
 		OpenAIBaseURL:            DefaultOpenAIBaseURL,
+		CodexSyncMode:            DefaultCodexSyncMode,
+		CodexBaseURL:             DefaultCodexBaseURL,
 		GCPBillingMode:           DefaultGCPBillingMode,
 		GCPCycleStartDay:         1,
 		GCPMonthlyGrantUSD:       DefaultGCPMonthlyGrant,
@@ -71,6 +81,7 @@ func Default() Config {
 		ColabGPURates:            DefaultGPURates(),
 		GoogleAICycleStartDay:    1,
 		GoogleAIMonthlyGrantCred: DefaultGoogleAIMonthlyGrant,
+		GoogleAIPlanSyncMode:     DefaultGoogleAIPlanSyncMode,
 		TerminalCmd:              DefaultTerminalCmd,
 	}
 }
@@ -162,6 +173,12 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")); v != "" {
 		cfg.OpenAIBaseURL = v
 	}
+	if v := strings.TrimSpace(os.Getenv("SUBTRACK_CODEX_SYNC_MODE")); v != "" {
+		cfg.CodexSyncMode = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("CODEX_BASE_URL")); v != "" {
+		cfg.CodexBaseURL = v
+	}
 	if v := strings.TrimSpace(os.Getenv("SUBTRACK_GCP_BILLING_MODE")); v != "" {
 		cfg.GCPBillingMode = strings.ToLower(v)
 	}
@@ -170,6 +187,12 @@ func applyEnv(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("SUBTRACK_COLAB_SYNC_MODE")); v != "" {
 		cfg.ColabSyncMode = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("SUBTRACK_GOOGLE_AI_PLAN_SYNC_MODE")); v != "" {
+		cfg.GoogleAIPlanSyncMode = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("SUBTRACK_AGY_BIN")); v != "" {
+		cfg.AgyBin = v
 	}
 	if v := strings.TrimSpace(os.Getenv("SUBTRACK_TERMINAL_CMD")); v != "" {
 		cfg.TerminalCmd = v
@@ -221,6 +244,28 @@ func (c *Config) Validate() error {
 	}
 	c.ColabSyncMode = colabMode
 
+	codexMode := strings.ToLower(strings.TrimSpace(c.CodexSyncMode))
+	if codexMode == "" {
+		codexMode = DefaultCodexSyncMode
+	}
+	if codexMode != "auto" && codexMode != "off" {
+		return fmt.Errorf("codex_sync_mode must be \"auto\" or \"off\" (got %q)", c.CodexSyncMode)
+	}
+	c.CodexSyncMode = codexMode
+
+	if strings.TrimSpace(c.CodexBaseURL) == "" {
+		c.CodexBaseURL = DefaultCodexBaseURL
+	}
+
+	planMode := strings.ToLower(strings.TrimSpace(c.GoogleAIPlanSyncMode))
+	if planMode == "" {
+		planMode = DefaultGoogleAIPlanSyncMode
+	}
+	if planMode != "auto" && planMode != "off" {
+		return fmt.Errorf("google_ai_plan_sync_mode must be \"auto\" or \"off\" (got %q)", c.GoogleAIPlanSyncMode)
+	}
+	c.GoogleAIPlanSyncMode = planMode
+
 	if strings.TrimSpace(c.OpenAIBaseURL) == "" {
 		c.OpenAIBaseURL = DefaultOpenAIBaseURL
 	}
@@ -247,6 +292,9 @@ openai_admin_key = ""
 openai_cycle_start_day = 1
 openai_monthly_grant_usd = 100
 
+# OpenAI ChatGPT Pro / Codex subscription usage limits ("auto" or "off")
+codex_sync_mode = "auto"
+
 # GCP billing mode: "manual" or "bigquery"
 gcp_billing_mode = "manual"
 gcp_bq_table = ""
@@ -261,6 +309,9 @@ colab_monthly_grant_ccu = 2000
 # Google AI Ultra AI Credits for Flow / Whisk / Veo (monthly reset + non-expiring top-up)
 google_ai_cycle_start_day = 1
 google_ai_monthly_credits = 25000
+
+# Google AI Ultra / Antigravity plan quota limits ("auto" polls agy usage --json or Cloud Code API)
+google_ai_plan_sync_mode = "auto"
 
 # Command used by Noctalia Shell to launch the watch TUI
 terminal_cmd = "foot -e subtrack -w"
@@ -345,6 +396,18 @@ func ParseTOML(content string, cfg *Config) error {
 				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
 			}
 			cfg.OpenAIMonthlyGrantUSD = f
+		case "codex_sync_mode", "codex.sync_mode":
+			s, err := parseTOMLString(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.CodexSyncMode = strings.ToLower(strings.TrimSpace(s))
+		case "codex_base_url", "codex.base_url":
+			s, err := parseTOMLString(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.CodexBaseURL = strings.TrimSpace(s)
 		case "gcp_billing_mode", "gcp.billing_mode":
 			s, err := parseTOMLString(rawVal)
 			if err != nil {
@@ -399,6 +462,18 @@ func ParseTOML(content string, cfg *Config) error {
 				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
 			}
 			cfg.GoogleAIMonthlyGrantCred = f
+		case "google_ai_plan_sync_mode", "google_ai.plan_sync_mode":
+			s, err := parseTOMLString(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.GoogleAIPlanSyncMode = strings.ToLower(strings.TrimSpace(s))
+		case "agy_bin", "google_ai.agy_bin":
+			s, err := parseTOMLString(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.AgyBin = strings.TrimSpace(s)
 		case "terminal_cmd":
 			s, err := parseTOMLString(rawVal)
 			if err != nil {

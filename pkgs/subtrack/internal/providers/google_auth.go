@@ -35,13 +35,16 @@ type ProviderAuthState struct {
 	UpdatedAt  time.Time `json:"updated_at"`
 	CredsPath  string    `json:"creds_path,omitempty"`
 	Discovered string    `json:"discovered_bq_table,omitempty"`
+	Managed    bool      `json:"managed,omitempty"`
 }
 
-// AuthStatusFile aggregates OAuth connection status for Colab and GCP.
+// AuthStatusFile aggregates OAuth / CLI connection status for Colab, GCP, Codex, and Google AI Plan.
 type AuthStatusFile struct {
 	UpdatedAt time.Time         `json:"updated_at"`
 	Colab     ProviderAuthState `json:"colab"`
 	GCP       ProviderAuthState `json:"gcp"`
+	Codex     ProviderAuthState `json:"codex"`
+	GoogleAI  ProviderAuthState `json:"google_ai"`
 }
 
 // adcAuthorizedUser matches application_default_credentials.json produced by
@@ -282,14 +285,16 @@ func FetchGoogleUserEmail(ctx context.Context, httpClient *http.Client, userInfo
 	return strings.TrimSpace(parsed.Email), nil
 }
 
-// InspectAuthStatus computes live connection status for Colab and GCP (merging persisted
-// email/pending/error info with actual on-disk credential presence).
+// InspectAuthStatus computes live connection status for Colab, GCP, Codex, and Google AI Plan
+// (merging persisted email/pending/error info with actual on-disk credential presence).
 func InspectAuthStatus(stateDir string) AuthStatusFile {
 	now := time.Now().UTC()
 	out := AuthStatusFile{
 		UpdatedAt: now,
 		Colab:     ProviderAuthState{State: "disconnected", UpdatedAt: now},
 		GCP:       ProviderAuthState{State: "disconnected", UpdatedAt: now},
+		Codex:     ProviderAuthState{State: "disconnected", UpdatedAt: now},
+		GoogleAI:  ProviderAuthState{State: "disconnected", UpdatedAt: now},
 	}
 
 	if statusPath, err := AuthStatusPath(stateDir); err == nil {
@@ -301,7 +306,7 @@ func InspectAuthStatus(stateDir string) AuthStatusFile {
 		}
 	}
 
-	reconcile := func(name string, cur *ProviderAuthState) {
+	reconcileGoogle := func(name string, cur *ProviderAuthState) {
 		// Keep recent "pending" state (within 5 minutes) while browser sign-in is open.
 		if cur.State == "pending" && time.Since(cur.UpdatedAt) < 5*time.Minute {
 			return
@@ -310,6 +315,7 @@ func InspectAuthStatus(stateDir string) AuthStatusFile {
 			if _, statErr := os.Stat(p); statErr == nil {
 				cur.State = "connected"
 				cur.CredsPath = p
+				cur.Managed = true
 				cur.Error = ""
 				return
 			}
@@ -319,28 +325,110 @@ func InspectAuthStatus(stateDir string) AuthStatusFile {
 			if strings.TrimSpace(os.Getenv("COLAB_ACCESS_TOKEN")) != "" {
 				cur.State = "connected"
 				cur.Detail = "COLAB_ACCESS_TOKEN"
+				cur.Managed = false
 				return
 			}
 			if _, err := exec.LookPath("colab"); err == nil {
 				cur.State = "connected"
 				cur.Detail = "colab CLI"
+				cur.Managed = false
 				return
 			}
 		}
 		if name == "gcp" && strings.TrimSpace(os.Getenv("GCP_ACCESS_TOKEN")) != "" {
 			cur.State = "connected"
 			cur.Detail = "GCP_ACCESS_TOKEN"
+			cur.Managed = false
 			return
 		}
 		if cur.State != "error" {
 			cur.State = "disconnected"
 			cur.Email = ""
 			cur.CredsPath = ""
+			cur.Managed = false
 		}
 	}
 
-	reconcile("colab", &out.Colab)
-	reconcile("gcp", &out.GCP)
+	reconcileCodex := func(cur *ProviderAuthState) {
+		if cur.State == "pending" && time.Since(cur.UpdatedAt) < 5*time.Minute {
+			return
+		}
+		client := NewCodexClient(config.DefaultCodexSyncMode, config.DefaultCodexBaseURL)
+		if cred, ok := client.discoverCredential(); ok {
+			cur.State = "connected"
+			cur.Managed = cred.Managed
+			cur.CredsPath = cred.Path
+			cur.Error = ""
+			if cred.Email != "" {
+				cur.Email = cred.Email
+			}
+			switch cred.Source {
+			case "subtrack_oauth":
+				if cur.Detail == "" || strings.HasPrefix(cur.Detail, "via ") || cur.Detail == "Waiting for browser sign-in…" {
+					cur.Detail = "SubTrack OAuth"
+				}
+			case "codex_cli":
+				cur.Detail = "via ~/.codex/auth.json"
+			case "pi_agent":
+				cur.Detail = "via pi auth"
+			case "env":
+				cur.Detail = "CODEX_ACCESS_TOKEN"
+			}
+			return
+		}
+		if cur.State != "error" {
+			cur.State = "disconnected"
+			cur.Email = ""
+			cur.Detail = ""
+			cur.CredsPath = ""
+			cur.Managed = false
+		}
+	}
+
+	reconcileGoogleAI := func(cur *ProviderAuthState) {
+		if cur.State == "pending" && time.Since(cur.UpdatedAt) < 5*time.Minute {
+			return
+		}
+		if bin := FindAgyBinary(""); bin != "" {
+			cur.State = "connected"
+			cur.Managed = false
+			cur.CredsPath = bin
+			cur.Error = ""
+			if cur.Detail == "" || cur.Detail == "Waiting for browser sign-in…" {
+				cur.Detail = "agy CLI"
+			}
+			return
+		}
+		if strings.TrimSpace(os.Getenv("GOOGLE_AI_ACCESS_TOKEN")) != "" {
+			cur.State = "connected"
+			cur.Managed = false
+			cur.Detail = "GOOGLE_AI_ACCESS_TOKEN"
+			cur.Error = ""
+			return
+		}
+		if p, err := SubtrackProviderADCPath("google_ai"); err == nil {
+			if _, statErr := os.Stat(p); statErr == nil {
+				cur.State = "connected"
+				cur.Managed = true
+				cur.CredsPath = p
+				cur.Detail = "Google OAuth"
+				cur.Error = ""
+				return
+			}
+		}
+		if cur.State != "error" {
+			cur.State = "disconnected"
+			cur.Email = ""
+			cur.Detail = ""
+			cur.CredsPath = ""
+			cur.Managed = false
+		}
+	}
+
+	reconcileGoogle("colab", &out.Colab)
+	reconcileGoogle("gcp", &out.GCP)
+	reconcileCodex(&out.Codex)
+	reconcileGoogleAI(&out.GoogleAI)
 	out.UpdatedAt = now
 	return out
 }

@@ -171,12 +171,29 @@ func runSync(cfg config.Config, ledgerPath, statePath string) error {
 	gcp := summary.Snapshot.Pools.GCPCredits
 	colab := summary.Snapshot.Pools.ColabCCU
 	ai := summary.Snapshot.Pools.GoogleAICredits
-	fmt.Printf("Synced %s · OAI $%.2f/$%.2f (%s) | GCP $%.2f/$%.2f | Colab %d/%d (+%d bank) | AI %d/%d (+%d top-up)\n",
+	extra := ""
+	if cx := summary.Snapshot.UsageLimits.Codex; cx.Configured && len(cx.Windows) > 0 {
+		w := cx.Windows[0]
+		extra += fmt.Sprintf(" | Codex %s %.0f%% left", w.Label, w.RemainingPct)
+	}
+	if gp := summary.Snapshot.UsageLimits.GoogleAIPlan; gp.Configured && len(gp.Groups) > 0 {
+		parts := make([]string, 0, len(gp.Groups))
+		for _, g := range gp.Groups {
+			if len(g.Windows) > 0 {
+				parts = append(parts, fmt.Sprintf("%s %.0f%%", shortGroupName(g.Name), g.Windows[0].RemainingPct))
+			}
+		}
+		if len(parts) > 0 {
+			extra += " | Plan " + strings.Join(parts, "/")
+		}
+	}
+	fmt.Printf("Synced %s · OAI $%.2f/$%.2f (%s) | GCP $%.2f/$%.2f | Colab %d/%d (+%d bank) | AI %d/%d (+%d top-up)%s\n",
 		statePath,
 		oai.Remaining, oai.Total, oai.Status,
 		gcp.Remaining, gcp.Total,
 		colab.Remaining, colab.Total, colab.BankedExtra,
 		ai.Remaining, ai.Total, ai.TopUpCredits,
+		extra,
 	)
 	return nil
 }
@@ -395,18 +412,48 @@ func runAddBucket(cfg config.Config, ledgerPath, statePath string, args []string
 	return nil
 }
 
+func shortGroupName(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.Contains(lower, "gemini"):
+		return "Gemini"
+	case strings.Contains(lower, "claude"):
+		return "3P"
+	default:
+		return name
+	}
+}
+
 func runLogin(cfg config.Config, stateDir, ledgerPath, statePath string, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: subtrack login <colab|gcp>")
+		return fmt.Errorf("usage: subtrack login <colab|gcp|codex|google-ai>")
 	}
 	provider := strings.ToLower(strings.TrimSpace(args[0]))
-	if provider != "colab" && provider != "gcp" {
-		return fmt.Errorf("unknown login provider %q (expected colab or gcp)", args[0])
+	if provider == "google_ai" {
+		provider = "google-ai"
+	}
+	switch provider {
+	case "colab", "gcp", "codex", "google-ai":
+	default:
+		return fmt.Errorf("unknown login provider %q (expected colab, gcp, codex, or google-ai)", args[0])
 	}
 
 	statusPath, err := providers.AuthStatusPath(stateDir)
 	if err != nil {
 		return err
+	}
+
+	setProviderState := func(st *providers.AuthStatusFile, pState providers.ProviderAuthState) {
+		switch provider {
+		case "colab":
+			st.Colab = pState
+		case "gcp":
+			st.GCP = pState
+		case "codex":
+			st.Codex = pState
+		case "google-ai":
+			st.GoogleAI = pState
+		}
 	}
 
 	writeStatus := func(mutate func(*providers.AuthStatusFile)) {
@@ -418,35 +465,45 @@ func runLogin(cfg config.Config, stateDir, ledgerPath, statePath string, args []
 
 	// Mark pending immediately so Noctalia Settings shows "Waiting for browser sign-in…".
 	writeStatus(func(st *providers.AuthStatusFile) {
-		pState := providers.ProviderAuthState{
+		setProviderState(st, providers.ProviderAuthState{
 			State:     "pending",
 			Detail:    "Waiting for browser sign-in…",
 			UpdatedAt: time.Now().UTC(),
-		}
-		if provider == "colab" {
-			st.Colab = pState
-		} else {
-			st.GCP = pState
-		}
+		})
 	})
 
-	fmt.Printf("Opening browser for Google %s OAuth sign-in...\n", strings.ToUpper(provider))
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
-	credsPath, email, loginErr := providers.RunGoogleOAuthLogin(ctx, provider, os.Stdout, os.Stderr)
+	var (
+		credsPath string
+		email     string
+		loginErr  error
+		managed   bool
+	)
+
+	switch provider {
+	case "colab", "gcp":
+		fmt.Printf("Opening browser for Google %s OAuth sign-in...\n", strings.ToUpper(provider))
+		credsPath, email, loginErr = providers.RunGoogleOAuthLogin(ctx, provider, os.Stdout, os.Stderr)
+		managed = true
+	case "codex":
+		fmt.Println("Opening browser for OpenAI Codex OAuth sign-in...")
+		credsPath, email, loginErr = providers.RunCodexOAuthLogin(ctx, os.Stdout)
+		managed = true
+	case "google-ai":
+		fmt.Println("Launching Antigravity (agy) login for Google AI plan limits...")
+		loginErr = providers.RunGoogleAIPlanLogin(ctx, cfg.AgyBin, os.Stdout, os.Stderr)
+		credsPath = providers.FindAgyBinary(cfg.AgyBin)
+	}
+
 	if loginErr != nil {
 		writeStatus(func(st *providers.AuthStatusFile) {
-			pState := providers.ProviderAuthState{
+			setProviderState(st, providers.ProviderAuthState{
 				State:     "error",
 				Error:     loginErr.Error(),
 				UpdatedAt: time.Now().UTC(),
-			}
-			if provider == "colab" {
-				st.Colab = pState
-			} else {
-				st.GCP = pState
-			}
+			})
 		})
 		return loginErr
 	}
@@ -464,60 +521,85 @@ func runLogin(cfg config.Config, stateDir, ledgerPath, statePath string, args []
 		}
 	}
 
-	// Immediately run a sync cycle so live Colab CCUs / GCP spend appear right away.
+	// Immediately run a sync cycle so live balances & usage limits appear right away.
 	syncCtx, syncCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer syncCancel()
 	if summary, sErr := providers.SyncOnce(syncCtx, cfg, ledgerPath, statePath, time.Now()); sErr == nil {
-		if provider == "colab" && summary.Colab.Configured {
-			detail = fmt.Sprintf("%.0f CCU (%.1f/hr, %d VMs)",
-				summary.Colab.CurrentBalance, summary.Colab.ConsumptionRateHourly, summary.Colab.AssignmentsCount)
+		switch provider {
+		case "colab":
+			if summary.Colab.Configured {
+				detail = fmt.Sprintf("%.0f CCU (%.1f/hr, %d VMs)",
+					summary.Colab.CurrentBalance, summary.Colab.ConsumptionRateHourly, summary.Colab.AssignmentsCount)
+			}
+		case "codex":
+			if summary.Codex.Configured && len(summary.Codex.Windows) > 0 {
+				w := summary.Codex.Windows[0]
+				detail = fmt.Sprintf("%s · %s %.0f%% left", summary.Codex.PlanType, w.Label, w.RemainingPct)
+			} else {
+				detail = "SubTrack OAuth"
+			}
+		case "google-ai":
+			if summary.GoogleAIPlan.Configured && len(summary.GoogleAIPlan.Groups) > 0 {
+				detail = fmt.Sprintf("agy CLI · %d model groups", len(summary.GoogleAIPlan.Groups))
+			} else {
+				detail = "agy CLI"
+			}
 		}
 	}
 
 	writeStatus(func(st *providers.AuthStatusFile) {
-		pState := providers.ProviderAuthState{
+		setProviderState(st, providers.ProviderAuthState{
 			State:      "connected",
 			Email:      email,
 			Detail:     detail,
 			CredsPath:  credsPath,
 			Discovered: discoveredTable,
+			Managed:    managed,
 			UpdatedAt:  time.Now().UTC(),
-		}
-		if provider == "colab" {
-			st.Colab = pState
-		} else {
-			st.GCP = pState
-		}
+		})
 	})
 
 	if email != "" {
-		fmt.Printf("Signed in to Google %s as %s (%s)\n", strings.ToUpper(provider), email, detail)
+		fmt.Printf("Signed in to %s as %s (%s)\n", strings.ToUpper(provider), email, detail)
 	} else {
-		fmt.Printf("Signed in to Google %s (%s)\n", strings.ToUpper(provider), detail)
+		fmt.Printf("Signed in to %s (%s)\n", strings.ToUpper(provider), detail)
 	}
 	return nil
 }
 
 func runLogout(stateDir string, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: subtrack logout <colab|gcp>")
+		return fmt.Errorf("usage: subtrack logout <colab|gcp|codex>")
 	}
 	provider := strings.ToLower(strings.TrimSpace(args[0]))
-	if err := providers.LogoutGoogleProvider(provider); err != nil {
-		return err
+	switch provider {
+	case "colab", "gcp":
+		if err := providers.LogoutGoogleProvider(provider); err != nil {
+			return err
+		}
+	case "codex":
+		if err := providers.LogoutCodex(); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown logout provider %q (expected colab, gcp, or codex)", args[0])
 	}
 	if statusPath, err := providers.AuthStatusPath(stateDir); err == nil {
 		st := providers.InspectAuthStatus(stateDir)
 		disconnected := providers.ProviderAuthState{State: "disconnected", UpdatedAt: time.Now().UTC()}
-		if provider == "colab" {
+		switch provider {
+		case "colab":
 			st.Colab = disconnected
-		} else {
+		case "gcp":
 			st.GCP = disconnected
+		case "codex":
+			// Re-inspect because external ~/.codex or ~/.pi credentials may still exist read-only.
+			st.Codex = providers.InspectAuthStatus(stateDir).Codex
 		}
 		st.UpdatedAt = time.Now().UTC()
 		_ = state.WriteAtomic(statusPath, st)
 	}
-	fmt.Printf("Signed out of Google %s\n", strings.ToUpper(provider))
+	fmt.Printf("Signed out of %s\n", strings.ToUpper(provider))
 	return nil
 }
 
@@ -531,22 +613,23 @@ func runAuthStatus(stateDir string, jsonOut bool) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(st)
 	}
-	fmt.Printf("Colab OAuth : %s", st.Colab.State)
-	if st.Colab.Email != "" {
-		fmt.Printf(" (%s)", st.Colab.Email)
+	printRow := func(label string, p providers.ProviderAuthState) {
+		fmt.Printf("%-14s: %s", label, p.State)
+		if p.Email != "" {
+			fmt.Printf(" (%s)", p.Email)
+		}
+		if p.Detail != "" {
+			fmt.Printf(" · %s", p.Detail)
+		}
+		if p.Discovered != "" {
+			fmt.Printf(" · BQ table: %s", p.Discovered)
+		}
+		fmt.Println()
 	}
-	if st.Colab.Detail != "" {
-		fmt.Printf(" · %s", st.Colab.Detail)
-	}
-	fmt.Println()
-	fmt.Printf("GCP OAuth   : %s", st.GCP.State)
-	if st.GCP.Email != "" {
-		fmt.Printf(" (%s)", st.GCP.Email)
-	}
-	if st.GCP.Discovered != "" {
-		fmt.Printf(" · BQ table: %s", st.GCP.Discovered)
-	}
-	fmt.Println()
+	printRow("OpenAI Codex", st.Codex)
+	printRow("Google AI Plan", st.GoogleAI)
+	printRow("Colab OAuth", st.Colab)
+	printRow("GCP OAuth", st.GCP)
 	return nil
 }
 
@@ -676,9 +759,9 @@ Usage:
   subtrack log-ai-credits <credits>                    Deduct Google AI Credits (Flow/Veo; monthly then top-up)
   subtrack set-balance [--extra <n>] <pool> <amount>   Seed real/accumulated balance for any pool
   subtrack add-bucket <gcp_credits|colab_ccu> <amt> <YYYY-MM-DD>  Add an existing FIFO batch with expiry
-  subtrack login <colab|gcp>                           Sign in via Google OAuth browser flow (isolated ADC)
-  subtrack logout <colab|gcp>                          Remove saved OAuth credentials for Colab or GCP
-  subtrack auth-status                                 Show Google Colab & GCP OAuth connection status
+  subtrack login <colab|gcp|codex|google-ai>           Sign in via OAuth / CLI browser flow
+  subtrack logout <colab|gcp|codex>                    Remove saved SubTrack OAuth credentials
+  subtrack auth-status                                 Show Codex, Google AI, Colab & GCP auth status
   subtrack init-config                                 Write starter ~/.config/subtrack/config.toml
 
 Flags:

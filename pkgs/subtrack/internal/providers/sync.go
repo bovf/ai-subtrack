@@ -12,13 +12,15 @@ import (
 
 // SyncSummary captures the outcome of a single sync cycle.
 type SyncSummary struct {
-	Snapshot    ledger.StateSnapshot
-	OpenAI      OpenAISpendResult
-	OpenAIUsage OpenAIUsageResult
-	GCP         GCPSpendResult
-	Colab       ColabBalanceResult
-	Initialized bool
-	Warnings    []string
+	Snapshot     ledger.StateSnapshot
+	OpenAI       OpenAISpendResult
+	OpenAIUsage  OpenAIUsageResult
+	Codex        ledger.CodexUsageLimits
+	GCP          GCPSpendResult
+	Colab        ColabBalanceResult
+	GoogleAIPlan ledger.GoogleAIPlanLimits
+	Initialized  bool
+	Warnings     []string
 }
 
 // SyncOnce loads/advances the ledger, polls configured providers (OpenAI & GCP),
@@ -76,6 +78,32 @@ func SyncOnce(ctx context.Context, cfg config.Config, ledgerPath, statePath stri
 		summary.Warnings = append(summary.Warnings, fmt.Sprintf("colab poll: %v", colabErr))
 	} else if colabRes.Configured {
 		l.SyncColabLiveBalance(colabRes.CurrentBalance, colabRes.ConsumptionRateHourly, colabRes.AssignmentsCount, nowUTC)
+	}
+
+	// 4. Poll OpenAI ChatGPT Pro / Codex subscription usage limits (/backend-api/wham/usage).
+	codexClient := NewCodexClient(cfg.CodexSyncMode, cfg.CodexBaseURL)
+	codexRes, codexErr := codexClient.FetchUsageLimits(ctx)
+	summary.Codex = codexRes
+	if codexErr != nil {
+		summary.Warnings = append(summary.Warnings, fmt.Sprintf("codex limits poll: %v", codexErr))
+		if l.CodexLimits.Configured {
+			l.CodexLimits.Error = codexErr.Error()
+		}
+	} else if codexRes.Configured {
+		l.ApplyCodexUsageLimits(codexRes, nowUTC)
+	}
+
+	// 5. Poll Google AI Ultra / Antigravity plan quota limits (`agy usage --json` or Cloud Code API).
+	planClient := NewGoogleAIPlanClient(cfg.GoogleAIPlanSyncMode, cfg.AgyBin)
+	planRes, planErr := planClient.FetchPlanLimits(ctx)
+	summary.GoogleAIPlan = planRes
+	if planErr != nil {
+		summary.Warnings = append(summary.Warnings, fmt.Sprintf("google ai plan poll: %v", planErr))
+		if l.GoogleAILimits.Configured {
+			l.GoogleAILimits.Error = planErr.Error()
+		}
+	} else if planRes.Configured {
+		l.ApplyGoogleAIPlanLimits(planRes, nowUTC)
 	}
 
 	snap, err := state.SaveAll(ledgerPath, statePath, l, nowUTC)

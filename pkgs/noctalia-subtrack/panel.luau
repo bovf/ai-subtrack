@@ -18,7 +18,9 @@ local EMERALD = "#30D158"
 local BLUE = "#0A84FF"
 local VIOLET = "#BF5AF2"
 local AMBER = "#FF9F0A"
+local RED = "#FF453A"
 local AMBER_BG = "#2B2214"
+local RED_BG = "#2D1819"
 local TEXT_PRIMARY = "#F2F2F7"
 local TEXT_MUTED = "#9A9AA6"
 local WHITE = "#FFFFFF"
@@ -169,6 +171,66 @@ local function formatCompactNum(n: number): string
     return string.format("%.1fk", n / 1000)
   end
   return tostring(math.floor(n + 0.5))
+end
+
+local function formatCountdown(ts: any): string
+  local epoch = parseIso8601Utc(ts)
+  if not epoch then
+    return ""
+  end
+  local secs = epoch - os.time()
+  if secs <= 0 then
+    return "now"
+  end
+  local days = math.floor(secs / 86400)
+  local hours = math.floor((secs % 86400) / 3600)
+  local mins = math.floor((secs % 3600) / 60)
+  if days > 0 then
+    return string.format("%dd %dh", days, hours)
+  end
+  if hours > 0 then
+    return string.format("%dh %dm", hours, mins)
+  end
+  return string.format("%dm", math.max(1, mins))
+end
+
+local function formatPlanType(plan: any): string
+  local p = string.lower(safeStr(plan, ""))
+  if p == "prolite" or p == "pro_lite" or p == "pro-lite" then
+    return "PRO LITE"
+  elseif p == "pro" then
+    return "PRO"
+  elseif p == "plus" then
+    return "PLUS"
+  elseif p == "team" then
+    return "TEAM"
+  elseif p == "enterprise" then
+    return "ENT"
+  elseif p ~= "" then
+    return string.upper(p)
+  end
+  return ""
+end
+
+local function compactGroupName(name: string): string
+  local lower = string.lower(name)
+  if string.find(lower, "gemini", 1, true) then
+    return "Gemini"
+  end
+  if string.find(lower, "claude", 1, true) then
+    return "Claude & GPT"
+  end
+  return name
+end
+
+local function limitAccentColor(remPct: number, status: string, defaultColor: string): string
+  if status == "LIMIT_REACHED" or remPct <= 10 then
+    return RED
+  end
+  if status == "HIGH_USAGE" or remPct <= 25 then
+    return AMBER
+  end
+  return defaultColor
 end
 
 local function readTerminalCmd(): string?
@@ -326,7 +388,7 @@ local function renderHeader(syncText: string, stale: boolean)
   })
 end
 
-local function renderOpenAICard(oai: any)
+local function renderOpenAICard(oai: any, codex: any)
   local remaining = safeNum(oai.remaining, 0)
   local total = math.max(0.01, safeNum(oai.total, 100))
   local prepaid = safeNum(oai.prepaid_balance_usd, 0)
@@ -400,6 +462,74 @@ local function renderOpenAICard(oai: any)
     }))
   end
 
+  -- Codex subscription usage limits (5h / Weekly windows from /backend-api/wham/usage)
+  if codex and codex.configured == true then
+    local windows = safeTable(codex.windows)
+    local planTag = formatPlanType(codex.plan_type)
+    local cxStatus = safeStr(codex.status, "OK")
+    local cxErr = safeStr(codex.error, "")
+
+    local cxTagText = cxStatus == "LIMIT_REACHED" and "LIMIT HIT" or (planTag ~= "" and planTag or "ACTIVE")
+    local cxTagColor = cxStatus == "LIMIT_REACHED" and RED or (cxStatus == "HIGH_USAGE" and AMBER or TEXT_MUTED)
+    local cxTagBg = cxStatus == "LIMIT_REACHED" and RED_BG or (cxStatus == "HIGH_USAGE" and AMBER_BG or "#25252D")
+    local cxTagBorder = cxStatus == "LIMIT_REACHED" and RED or (cxStatus == "HIGH_USAGE" and AMBER or BORDER)
+
+    table.insert(cardChildren, ui.separator({ color = BORDER, thickness = 1 }))
+    table.insert(cardChildren, ui.row({ justify = "space_between", align = "center", gap = 6 }, {
+      ui.label({ text = "Codex Usage Limits", fontSize = 11, fontWeight = "semibold", color = TEXT_PRIMARY }),
+      ui.row({
+        fill = cxTagBg,
+        border = cxTagBorder,
+        borderWidth = 1,
+        radius = 5,
+        paddingH = 5,
+        paddingV = 1,
+        align = "center",
+      }, {
+        ui.label({ text = cxTagText, fontSize = 9, fontWeight = "bold", color = cxTagColor }),
+      }),
+    }))
+
+    if windows and #windows > 0 then
+      for _, win in ipairs(windows) do
+        if type(win) == "table" then
+          local wLabel = safeStr(win.label, "Limit")
+          local remPct = clamp(safeNum(win.remaining_pct, 100 - safeNum(win.used_pct, 0)), 0, 100)
+          local wStatus = safeStr(win.status, "OK")
+          local wColor = limitAccentColor(remPct, wStatus, EMERALD)
+          local resetStr = formatCountdown(win.reset_at)
+          local rightText = string.format("%d%% left", math.floor(remPct + 0.5))
+          if resetStr ~= "" then
+            rightText = rightText .. " · " .. resetStr
+          end
+
+          table.insert(cardChildren, ui.column({ gap = 3, align = "stretch" }, {
+            ui.row({ justify = "space_between", align = "center" }, {
+              ui.label({ text = wLabel .. " limit", fontSize = 11, color = TEXT_MUTED }),
+              ui.label({ text = rightText, fontSize = 11, fontWeight = "medium", color = wColor }),
+            }),
+            ui.progress({
+              progress = clamp(remPct / 100, 0, 1),
+              fill = wColor,
+              track = BORDER,
+              height = 5,
+              radius = 3,
+            }),
+          }))
+        end
+      end
+    end
+
+    if cxErr ~= "" then
+      table.insert(cardChildren, ui.label({
+        text = "Cached · " .. cxErr,
+        fontSize = 9,
+        color = AMBER,
+        maxLines = 1,
+      }))
+    end
+  end
+
   return ui.column({
     fill = CARD_BG,
     border = BORDER,
@@ -411,7 +541,7 @@ local function renderOpenAICard(oai: any)
   }, cardChildren)
 end
 
-local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any)
+local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any, planLimits: any)
   local gcpRem = safeNum(gcp.remaining, 0)
   local gcpTotal = math.max(0.01, safeNum(gcp.total, 40))
   local gcpRemPct = clamp((gcpRem / gcpTotal) * 100, 0, 100)
@@ -534,6 +664,91 @@ local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any)
         color = TEXT_MUTED,
       }),
     }))
+  end
+
+  -- Micro-bar 4: Google AI Plan Usage Limits (Gemini / Claude & GPT 5h & Weekly windows)
+  if planLimits and planLimits.configured == true then
+    local groups = safeTable(planLimits.groups)
+    if groups and #groups > 0 then
+      local gpStatus = safeStr(planLimits.status, "OK")
+      local gpTagText = gpStatus == "LIMIT_REACHED" and "LIMIT HIT" or (gpStatus == "HIGH_USAGE" and "HIGH USE" or "ULTRA")
+      local gpTagColor = gpStatus == "LIMIT_REACHED" and RED or (gpStatus == "HIGH_USAGE" and AMBER or TEXT_MUTED)
+      local gpTagBg = gpStatus == "LIMIT_REACHED" and RED_BG or (gpStatus == "HIGH_USAGE" and AMBER_BG or "#25252D")
+      local gpTagBorder = gpStatus == "LIMIT_REACHED" and RED or (gpStatus == "HIGH_USAGE" and AMBER or BORDER)
+
+      table.insert(cardChildren, ui.separator({ color = BORDER, thickness = 1 }))
+      table.insert(cardChildren, ui.row({ justify = "space_between", align = "center", gap = 6 }, {
+        ui.label({ text = "AI Plan Usage Limits", fontSize = 11, fontWeight = "semibold", color = TEXT_PRIMARY }),
+        ui.row({
+          fill = gpTagBg,
+          border = gpTagBorder,
+          borderWidth = 1,
+          radius = 5,
+          paddingH = 5,
+          paddingV = 1,
+          align = "center",
+        }, {
+          ui.label({ text = gpTagText, fontSize = 9, fontWeight = "bold", color = gpTagColor }),
+        }),
+      }))
+
+      for _, grp in ipairs(groups) do
+        if type(grp) == "table" then
+          local gName = compactGroupName(safeStr(grp.name, "Google AI"))
+          local gWins = safeTable(grp.windows)
+          if gWins and #gWins > 0 then
+            local resetNotes: { string } = {}
+            local miniCols: { any } = {}
+            for _, w in ipairs(gWins) do
+              if type(w) == "table" then
+                local wLbl = safeStr(w.label, "Limit")
+                local remPct = clamp(safeNum(w.remaining_pct, 100 - safeNum(w.used_pct, 0)), 0, 100)
+                local wStatus = safeStr(w.status, "OK")
+                local baseColor = string.find(string.lower(gName), "gemini", 1, true) and BLUE or VIOLET
+                local wColor = limitAccentColor(remPct, wStatus, baseColor)
+                local cd = formatCountdown(w.reset_at)
+                if cd ~= "" then
+                  local shortKey = wLbl == "Weekly" and "7d" or wLbl
+                  table.insert(resetNotes, shortKey .. " " .. cd)
+                end
+                table.insert(miniCols, ui.column({ gap = 3, flexGrow = 1, align = "stretch" }, {
+                  ui.row({ justify = "space_between", align = "center" }, {
+                    ui.label({ text = wLbl, fontSize = 10, color = TEXT_MUTED }),
+                    ui.label({ text = string.format("%d%%", math.floor(remPct + 0.5)), fontSize = 10, fontWeight = "semibold", color = wColor }),
+                  }),
+                  ui.progress({
+                    progress = clamp(remPct / 100, 0, 1),
+                    fill = wColor,
+                    track = BORDER,
+                    height = 5,
+                    radius = 3,
+                  }),
+                }))
+              end
+            end
+
+            local rightNote = #resetNotes > 0 and ("Resets " .. table.concat(resetNotes, " · ")) or "Full quota"
+            table.insert(cardChildren, ui.column({ gap = 4, align = "stretch" }, {
+              ui.row({ justify = "space_between", align = "center", gap = 6 }, {
+                ui.label({ text = gName, fontSize = 11, fontWeight = "medium", color = TEXT_PRIMARY }),
+                ui.label({ text = rightNote, fontSize = 9, color = TEXT_MUTED, maxLines = 1 }),
+              }),
+              ui.row({ gap = 8, align = "center" }, miniCols),
+            }))
+          end
+        end
+      end
+
+      local gpErr = safeStr(planLimits.error, "")
+      if gpErr ~= "" then
+        table.insert(cardChildren, ui.label({
+          text = "Cached · " .. gpErr,
+          fontSize = 9,
+          color = AMBER,
+          maxLines = 1,
+        }))
+      end
+    end
   end
 
   return ui.column({
@@ -741,19 +956,28 @@ local function render()
   local gcp = safeTable(pools.gcp_credits) or {}
   local colab = safeTable(pools.colab_ccu) or {}
   local aiCreds = safeTable(pools.google_ai_credits)
+  local usageLimits = safeTable(currentState.usage_limits) or {}
+  local codexLimits = safeTable(usageLimits.codex)
+  local planLimits = safeTable(usageLimits.google_ai_plan)
 
-  table.insert(rootChildren, renderHeader(syncText, stale))
-  table.insert(rootChildren, renderOpenAICard(oai))
-  table.insert(rootChildren, renderGoogleUltraCard(gcp, colab, aiCreds))
+  local middleCards: { any } = {
+    renderOpenAICard(oai, codexLimits),
+    renderGoogleUltraCard(gcp, colab, aiCreds, planLimits),
+  }
 
   local alert = firstAlert()
   if alert then
-    table.insert(rootChildren, renderClaimDrawer(alert))
+    table.insert(middleCards, renderClaimDrawer(alert))
   else
-    table.insert(rootChildren, renderStatusCard(oai, colab))
+    table.insert(middleCards, renderStatusCard(oai, colab))
   end
 
-  table.insert(rootChildren, ui.spacer({ flexGrow = 1 }))
+  table.insert(rootChildren, renderHeader(syncText, stale))
+  table.insert(rootChildren, ui.scroll({
+    flexGrow = 1,
+    gap = 8,
+    align = "stretch",
+  }, middleCards))
   table.insert(rootChildren, renderFooter())
 
   panel.render(ui.column({

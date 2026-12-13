@@ -124,6 +124,8 @@ func RenderTable(snap ledger.StateSnapshot, now time.Time, cursorIdx int, watchM
 		writeMarkdownRow(&b, r, widths)
 	}
 
+	renderUsageLimitsTable(&b, snap.UsageLimits, now)
+
 	b.WriteString("\nACTIONS & FIFO BUCKETS\n")
 
 	for _, alert := range snap.Alerts {
@@ -600,6 +602,152 @@ func formatRolloverExpiry(t time.Time, window string) string {
 		return "—"
 	}
 	return fmt.Sprintf("%s (%s)", t.Format("Jan 02, 2006"), window)
+}
+
+func renderUsageLimitsTable(b *strings.Builder, limits ledger.UsageLimits, now time.Time) {
+	if !limits.Codex.Configured && !limits.GoogleAIPlan.Configured {
+		return
+	}
+
+	headers := []string{"SUBSCRIPTION LIMIT", "WINDOW", "REMAINING", "USED", "RESETS", "STATUS"}
+	rows := make([][]string, 0, 6)
+
+	if limits.Codex.Configured {
+		planLabel := "Codex"
+		if pretty := formatPlanType(limits.Codex.PlanType); pretty != "" {
+			planLabel = fmt.Sprintf("Codex (%s)", pretty)
+		}
+		if len(limits.Codex.Windows) == 0 {
+			rows = append(rows, []string{planLabel, "—", "—", "—", "—", formatLimitStatus(limits.Codex.Status)})
+		} else {
+			for _, w := range limits.Codex.Windows {
+				rows = append(rows, []string{
+					planLabel,
+					w.Label,
+					fmt.Sprintf("%.1f%%", w.RemainingPct),
+					fmt.Sprintf("%.1f%%", w.UsedPct),
+					formatResetCountdown(w.ResetAt, now),
+					formatLimitStatus(w.Status),
+				})
+			}
+		}
+	}
+
+	if limits.GoogleAIPlan.Configured {
+		for _, g := range limits.GoogleAIPlan.Groups {
+			groupLabel := "Google AI · " + compactPlanGroupName(g.Name)
+			for _, w := range g.Windows {
+				rows = append(rows, []string{
+					groupLabel,
+					w.Label,
+					fmt.Sprintf("%.1f%%", w.RemainingPct),
+					fmt.Sprintf("%.1f%%", w.UsedPct),
+					formatResetCountdown(w.ResetAt, now),
+					formatLimitStatus(w.Status),
+				})
+			}
+		}
+	}
+
+	if len(rows) == 0 {
+		return
+	}
+
+	widths := make([]int, len(headers))
+	for i, h := range headers {
+		widths[i] = utf8.RuneCountInString(h)
+	}
+	for _, r := range rows {
+		for i, cell := range r {
+			if w := utf8.RuneCountInString(cell); w > widths[i] {
+				widths[i] = w
+			}
+		}
+	}
+
+	b.WriteString("\nSUBSCRIPTION USAGE LIMITS\n\n")
+	writeMarkdownRow(b, headers, widths)
+	writeMarkdownSep(b, widths)
+	for _, r := range rows {
+		writeMarkdownRow(b, r, widths)
+	}
+}
+
+func formatPlanType(plan string) string {
+	switch strings.ToLower(strings.TrimSpace(plan)) {
+	case "":
+		return ""
+	case "prolite", "pro_lite", "pro-lite":
+		return "Pro Lite"
+	case "pro":
+		return "Pro"
+	case "plus":
+		return "Plus"
+	case "team":
+		return "Team"
+	case "enterprise":
+		return "Enterprise"
+	case "free":
+		return "Free"
+	default:
+		return plan
+	}
+}
+
+func compactPlanGroupName(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.Contains(lower, "gemini"):
+		return "Gemini"
+	case strings.Contains(lower, "claude"):
+		return "Claude & GPT"
+	default:
+		return strings.TrimSpace(name)
+	}
+}
+
+func formatLimitStatus(status string) string {
+	switch status {
+	case ledger.StatusLimitReached:
+		return "! LIMIT REACHED"
+	case ledger.StatusHighUsage:
+		return "! HIGH USAGE"
+	case ledger.StatusUnconfigured:
+		return "UNCONFIGURED"
+	default:
+		return "OK"
+	}
+}
+
+func formatResetCountdown(resetAt, now time.Time) string {
+	if resetAt.IsZero() {
+		return "—"
+	}
+	d := resetAt.Sub(now)
+	local := resetAt.Local()
+	if d <= 0 {
+		return "Resetting now"
+	}
+	totalMins := int(d.Minutes())
+	days := totalMins / (24 * 60)
+	hours := (totalMins % (24 * 60)) / 60
+	mins := totalMins % 60
+	var rel string
+	switch {
+	case days > 0:
+		rel = fmt.Sprintf("%dd %dh", days, hours)
+	case hours > 0:
+		rel = fmt.Sprintf("%dh %dm", hours, mins)
+	default:
+		if mins < 1 {
+			mins = 1
+		}
+		rel = fmt.Sprintf("%dm", mins)
+	}
+	if local.Format("2006-01-02") == now.Local().Format("2006-01-02") {
+		return fmt.Sprintf("Today %s (%s)", local.Format("15:04"), rel)
+	}
+	return fmt.Sprintf("%s (%s)", local.Format("Jan 02 15:04"), rel)
 }
 
 func formatRelativeAge(now, updated time.Time) string {

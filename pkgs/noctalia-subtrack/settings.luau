@@ -34,15 +34,19 @@ local keyFieldRev = 0
 local showApiKey = false
 local envKeyPresent = false
 
--- OAuth account states (loaded from auth_status.json)
-local colabAuth: any = { state = "disconnected", email = "", detail = "", error = "" }
-local gcpAuth: any = { state = "disconnected", email = "", detail = "", error = "", discovered_bq_table = "" }
+-- OAuth / CLI account states (loaded from auth_status.json)
+local codexAuth: any = { state = "disconnected", email = "", detail = "", error = "", managed = false }
+local googleAiAuth: any = { state = "disconnected", email = "", detail = "", error = "", managed = false }
+local colabAuth: any = { state = "disconnected", email = "", detail = "", error = "", managed = false }
+local gcpAuth: any = { state = "disconnected", email = "", detail = "", error = "", discovered_bq_table = "", managed = false }
 local lastAuthSignature = ""
 
 local openaiApiKey = ""
 local openaiCycleDay = "1"
 local openaiMonthlyGrant = "100"
 local openaiBaseUrl = ""
+local codexSyncMode = "auto"
+local codexBaseUrl = ""
 local gcpModeIndex = 0 -- 0 = manual, 1 = bigquery
 local gcpBqTable = ""
 local gcpCycleDay = "1"
@@ -52,6 +56,8 @@ local colabCycleDay = "1"
 local colabMonthlyGrant = "2000"
 local googleAiCycleDay = "1"
 local googleAiMonthlyCredits = "25000"
+local googleAiPlanSyncMode = "auto"
+local agyBin = ""
 local terminalCmd = "foot -e subtrack -w"
 local gpuRates: { [string]: string } = {
   t4 = "1.9",
@@ -139,6 +145,8 @@ local function resetDefaults()
   openaiCycleDay = "1"
   openaiMonthlyGrant = "100"
   openaiBaseUrl = ""
+  codexSyncMode = "auto"
+  codexBaseUrl = ""
   gcpModeIndex = 0
   gcpBqTable = ""
   gcpCycleDay = "1"
@@ -148,6 +156,8 @@ local function resetDefaults()
   colabMonthlyGrant = "2000"
   googleAiCycleDay = "1"
   googleAiMonthlyCredits = "25000"
+  googleAiPlanSyncMode = "auto"
+  agyBin = ""
   terminalCmd = "foot -e subtrack -w"
   gpuRates = {
     t4 = "1.9",
@@ -164,6 +174,8 @@ local function bumpSharedRevision()
 end
 
 local function loadAuthStatusFromDisk(): boolean
+  local prevCodexState = safeStr(codexAuth.state, "disconnected")
+  local prevGoogleAiState = safeStr(googleAiAuth.state, "disconnected")
   local prevColabState = safeStr(colabAuth.state, "disconnected")
   local prevGcpState = safeStr(gcpAuth.state, "disconnected")
 
@@ -171,6 +183,26 @@ local function loadAuthStatusFromDisk(): boolean
   if type(raw) == "string" and raw ~= "" then
     local decoded = noctalia.json.decode(raw)
     if type(decoded) == "table" then
+      local cx = safeTable(decoded.codex)
+      if cx then
+        codexAuth = {
+          state = safeStr(cx.state, "disconnected"),
+          email = safeStr(cx.email, ""),
+          detail = safeStr(cx.detail, ""),
+          error = safeStr(cx.error, ""),
+          managed = cx.managed == true,
+        }
+      end
+      local ga = safeTable(decoded.google_ai)
+      if ga then
+        googleAiAuth = {
+          state = safeStr(ga.state, "disconnected"),
+          email = safeStr(ga.email, ""),
+          detail = safeStr(ga.detail, ""),
+          error = safeStr(ga.error, ""),
+          managed = ga.managed == true,
+        }
+      end
       local c = safeTable(decoded.colab)
       if c then
         colabAuth = {
@@ -178,6 +210,7 @@ local function loadAuthStatusFromDisk(): boolean
           email = safeStr(c.email, ""),
           detail = safeStr(c.detail, ""),
           error = safeStr(c.error, ""),
+          managed = c.managed == true,
         }
       end
       local g = safeTable(decoded.gcp)
@@ -188,12 +221,22 @@ local function loadAuthStatusFromDisk(): boolean
           detail = safeStr(g.detail, ""),
           error = safeStr(g.error, ""),
           discovered_bq_table = safeStr(g.discovered_bq_table, ""),
+          managed = g.managed == true,
         }
       end
     end
   end
 
   -- Notify & refresh dashboard when a pending OAuth sign-in transitions to connected.
+  if prevCodexState == "pending" and codexAuth.state == "connected" then
+    local who = codexAuth.email ~= "" and (" (" .. codexAuth.email .. ")") or ""
+    noctalia.notify("AI SubTrack", "Signed in to OpenAI Codex" .. who)
+    bumpSharedRevision()
+  end
+  if prevGoogleAiState == "pending" and googleAiAuth.state == "connected" then
+    noctalia.notify("AI SubTrack", "Connected to Google AI Plan limits")
+    bumpSharedRevision()
+  end
   if prevColabState == "pending" and colabAuth.state == "connected" then
     local who = colabAuth.email ~= "" and (" (" .. colabAuth.email .. ")") or ""
     noctalia.notify("AI SubTrack", "Signed in to Google Colab" .. who)
@@ -211,6 +254,8 @@ local function loadAuthStatusFromDisk(): boolean
   end
 
   local sig = table.concat({
+    codexAuth.state, codexAuth.email, codexAuth.detail, codexAuth.error, tostring(codexAuth.managed),
+    googleAiAuth.state, googleAiAuth.email, googleAiAuth.detail, googleAiAuth.error,
     colabAuth.state, colabAuth.email, colabAuth.detail, colabAuth.error,
     gcpAuth.state, gcpAuth.email, gcpAuth.detail, gcpAuth.error, gcpAuth.discovered_bq_table,
   }, "|")
@@ -259,6 +304,11 @@ local function loadConfigFromDisk()
               if n then openaiCycleDay = tostring(math.floor(n)) end
             elseif full == "openai_monthly_grant_usd" or full == "openai.monthly_grant_usd" then
               if tonumber(val) then openaiMonthlyGrant = val end
+            elseif full == "codex_sync_mode" or full == "codex.sync_mode" then
+              local m = string.lower(trim(unquoteTomlString(val) or "auto"))
+              codexSyncMode = (m == "off") and "off" or "auto"
+            elseif full == "codex_base_url" or full == "codex.base_url" then
+              codexBaseUrl = trim(unquoteTomlString(val) or "")
             elseif full == "gcp_billing_mode" or full == "gcp.billing_mode" then
               local mode = string.lower(trim(unquoteTomlString(val) or "manual"))
               gcpModeIndex = mode == "bigquery" and 1 or 0
@@ -282,6 +332,11 @@ local function loadConfigFromDisk()
               if n then googleAiCycleDay = tostring(math.floor(n)) end
             elseif full == "google_ai_monthly_credits" or full == "google_ai.monthly_credits" then
               if tonumber(val) then googleAiMonthlyCredits = val end
+            elseif full == "google_ai_plan_sync_mode" or full == "google_ai.plan_sync_mode" then
+              local m = string.lower(trim(unquoteTomlString(val) or "auto"))
+              googleAiPlanSyncMode = (m == "off") and "off" or "auto"
+            elseif full == "agy_bin" or full == "google_ai.agy_bin" then
+              agyBin = trim(unquoteTomlString(val) or "")
             elseif full == "terminal_cmd" then
               local s = trim(unquoteTomlString(val) or "")
               if s ~= "" then terminalCmd = s end
@@ -350,6 +405,10 @@ local function buildConfigToml(): (string?, string?)
   if trim(openaiBaseUrl) ~= "" then
     table.insert(lines, "openai_base_url = " .. quoteTomlString(trim(openaiBaseUrl)))
   end
+  table.insert(lines, "codex_sync_mode = " .. quoteTomlString(codexSyncMode))
+  if trim(codexBaseUrl) ~= "" then
+    table.insert(lines, "codex_base_url = " .. quoteTomlString(trim(codexBaseUrl)))
+  end
 
   table.insert(lines, "")
   table.insert(lines, '# GCP billing mode: "manual" or "bigquery"')
@@ -364,6 +423,10 @@ local function buildConfigToml(): (string?, string?)
   table.insert(lines, "")
   table.insert(lines, "google_ai_cycle_start_day = " .. tostring(aiDayNum))
   table.insert(lines, "google_ai_monthly_credits = " .. tostring(aiGrant))
+  table.insert(lines, "google_ai_plan_sync_mode = " .. quoteTomlString(googleAiPlanSyncMode))
+  if trim(agyBin) ~= "" then
+    table.insert(lines, "agy_bin = " .. quoteTomlString(trim(agyBin)))
+  end
   table.insert(lines, "")
   table.insert(lines, "# Command used by Noctalia Shell to launch the watch TUI")
   table.insert(lines, "terminal_cmd = " .. quoteTomlString(term))
@@ -402,11 +465,12 @@ local function openExternalUrl(url: string)
   noctalia.runAsync("xdg-open " .. quoted)
 end
 
-local function renderOAuthRow(title: string, subtitleDisconnected: string, auth: any, loginHandler: string, logoutHandler: string)
+local function renderOAuthRow(title: string, subtitleDisconnected: string, auth: any, loginHandler: string, logoutHandler: string?)
   local st = safeStr(auth.state, "disconnected")
   local email = safeStr(auth.email, "")
   local detail = safeStr(auth.detail, "")
   local errMsg = safeStr(auth.error, "")
+  local managed = auth.managed == true
 
   local dotColor = TEXT_MUTED
   local subText = subtitleDisconnected
@@ -428,9 +492,15 @@ local function renderOAuthRow(title: string, subtitleDisconnected: string, auth:
     else
       subText = "Connected"
     end
-    btnText = "Sign out"
-    btnVariant = "outline"
-    btnHandler = logoutHandler
+    if logoutHandler and managed then
+      btnText = "Sign out"
+      btnVariant = "outline"
+      btnHandler = logoutHandler
+    else
+      btnText = "Re-login"
+      btnVariant = "outline"
+      btnHandler = loginHandler
+    end
   elseif st == "pending" then
     dotColor = AMBER
     subColor = AMBER
@@ -554,7 +624,7 @@ local function render()
   local apiKeyPlaceholder = envKeyPresent and "Overridden by OPENAI_ADMIN_KEY env var" or "sk-admin-..."
 
   local scrollChildren: { any } = {
-    -- Card 0: 1-Click Google OAuth Logins (Colab + GCP)
+    -- Card 0: 1-Click Account Logins (Codex, Google AI Plan, Colab, GCP)
     ui.column({
       fill = CARD_BG,
       border = BORDER,
@@ -565,11 +635,27 @@ local function render()
       align = "stretch",
     }, {
       ui.label({
-        text = "Google OAuth Logins (Auto-Sync)",
+        text = "Account Logins (Auto-Sync)",
         fontSize = 12,
         fontWeight = "semibold",
         color = TEXT_PRIMARY,
       }),
+      renderOAuthRow(
+        "OpenAI Codex Limits",
+        "Auto-sync ChatGPT Pro / Codex 5h & weekly limits",
+        codexAuth,
+        "onLoginCodexClicked",
+        "onLogoutCodexClicked"
+      ),
+      ui.separator({ color = BORDER, thickness = 1 }),
+      renderOAuthRow(
+        "Google AI Plan Limits",
+        "Auto-sync Gemini & Claude/GPT quota via agy CLI",
+        googleAiAuth,
+        "onLoginGoogleAiClicked",
+        nil
+      ),
+      ui.separator({ color = BORDER, thickness = 1 }),
       renderOAuthRow(
         "Google Colab",
         "Auto-sync live CCUs & active GPU burn rate",
@@ -794,6 +880,31 @@ end
 
 -- ── OAuth Sign-In / Sign-Out Handlers ───────────────────────────────────────
 
+function onLoginCodexClicked()
+  codexAuth = { state = "pending", email = "", detail = "Waiting for browser sign-in…", error = "", managed = true }
+  statusError = nil
+  statusInfo = "Browser opened for OpenAI Codex sign-in — approve access to enable auto-refreshing OAuth."
+  render()
+  noctalia.runAsync("subtrack login codex")
+end
+
+function onLogoutCodexClicked()
+  noctalia.runAsync("subtrack logout codex", function(_res)
+    codexAuth = { state = "disconnected", email = "", detail = "", error = "", managed = false }
+    loadAuthStatusFromDisk()
+    bumpSharedRevision()
+    render()
+  end, 15000)
+end
+
+function onLoginGoogleAiClicked()
+  googleAiAuth = { state = "pending", email = "", detail = "Waiting for browser sign-in…", error = "", managed = false }
+  statusError = nil
+  statusInfo = "Launched Antigravity (agy login) for Google AI plan quota limits."
+  render()
+  noctalia.runAsync("subtrack login google-ai")
+end
+
 function onLoginColabClicked()
   colabAuth = { state = "pending", email = "", detail = "Waiting for browser sign-in…", error = "" }
   statusError = nil
@@ -975,7 +1086,8 @@ end
 
 function update()
   if loadAuthStatusFromDisk() then
-    if colabAuth.state ~= "pending" and gcpAuth.state ~= "pending" and not saving then
+    if codexAuth.state ~= "pending" and googleAiAuth.state ~= "pending"
+      and colabAuth.state ~= "pending" and gcpAuth.state ~= "pending" and not saving then
       statusInfo = nil
     end
     render()

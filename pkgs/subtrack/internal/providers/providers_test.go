@@ -141,6 +141,9 @@ func TestGCPBigQueryRESTAndSyncOnce(t *testing.T) {
 	cfg.OpenAIAdminKey = "sk-test"
 	cfg.OpenAIBaseURL = oaiSrv.URL
 	cfg.OpenAICycleStartDay = 19
+	cfg.ColabSyncMode = "manual"
+	cfg.CodexSyncMode = "off"
+	cfg.GoogleAIPlanSyncMode = "off"
 
 	summary, err := providers.SyncOnce(context.Background(), cfg, ledgerPath, statePath, now)
 	if err != nil {
@@ -220,6 +223,8 @@ func TestGoogleADCOAuthRefreshAndGCPPromotionalCredits(t *testing.T) {
 		t.Fatalf("write ADC file: %v", err)
 	}
 
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("SUBTRACK_CONFIG", "")
 	t.Setenv("GCP_ACCESS_TOKEN", "")
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcFile)
 
@@ -282,5 +287,258 @@ func TestPerProviderADCIsolationAndUserInfo(t *testing.T) {
 	}
 	if _, statErr := os.Stat(colabPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected colab ADC removed after logout")
+	}
+}
+
+func TestCodexUsageLimitsWhamAndManagedRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	// 1. Test read-only Pi auth discovery with Pro Lite weekly-only payload.
+	piDir := t.TempDir()
+	piAuthPath := filepath.Join(piDir, "auth.json")
+	if err := os.WriteFile(piAuthPath, []byte(`{
+		"openai-codex": {
+			"type": "oauth",
+			"access": "tok-pi-readonly",
+			"accountId": "acc-1234",
+			"expires": 1797893548751
+		}
+	}`), 0o600); err != nil {
+		t.Fatalf("write pi auth: %v", err)
+	}
+
+	whamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/backend-api/wham/usage" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		if r.Header.Get("ChatGPT-Account-Id") != "acc-1234" {
+			t.Errorf("unexpected account header: %q", r.Header.Get("ChatGPT-Account-Id"))
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-pi-readonly":
+			_, _ = w.Write([]byte(`{
+				"plan_type": "prolite",
+				"rate_limit": {
+					"allowed": true,
+					"limit_reached": false,
+					"primary_window": {
+						"used_percent": 26,
+						"limit_window_seconds": 604800,
+						"reset_after_seconds": 522114,
+						"reset_at": 1797678444
+					},
+					"secondary_window": null
+				},
+				"code_review_rate_limit": null,
+				"credits": {"balance": "0"}
+			}`))
+		case "Bearer tok-expired":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "Bearer tok-fresh":
+			_, _ = w.Write([]byte(`{
+				"plan_type": "pro",
+				"rate_limit": {
+					"allowed": true,
+					"limit_reached": false,
+					"primary_window": {
+						"used_percent": 85,
+						"limit_window_seconds": 18000,
+						"reset_after_seconds": 3600,
+						"reset_at": 1797166800
+					},
+					"secondary_window": {
+						"used_percent": 40,
+						"limit_window_seconds": 604800,
+						"reset_after_seconds": 300000,
+						"reset_at": 1797463200
+					}
+				},
+				"code_review_rate_limit": {
+					"allowed": true,
+					"limit_reached": false,
+					"primary_window": {
+						"used_percent": 10,
+						"limit_window_seconds": 604800,
+						"reset_after_seconds": 400000
+					}
+				}
+			}`))
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer whamSrv.Close()
+
+	t.Setenv("CODEX_ACCESS_TOKEN", "")
+	t.Setenv("CODEX_ACCOUNT_ID", "")
+
+	client := providers.NewCodexClient("auto", whamSrv.URL)
+	client.Now = func() time.Time { return now }
+	client.ManagedCredPath = filepath.Join(t.TempDir(), "missing.json")
+	client.CodexCLIPath = filepath.Join(t.TempDir(), "missing-cli.json")
+	client.PiAuthPath = piAuthPath
+
+	limits, err := client.FetchUsageLimits(context.Background())
+	if err != nil {
+		t.Fatalf("FetchUsageLimits (pi_agent) failed: %v", err)
+	}
+	if !limits.Configured || limits.Source != "pi_agent" || limits.PlanType != "prolite" {
+		t.Fatalf("unexpected codex metadata: %+v", limits)
+	}
+	if len(limits.Windows) != 1 || limits.Windows[0].Label != "Weekly" || limits.Windows[0].RemainingPct != 74 {
+		t.Fatalf("unexpected codex windows: %+v", limits.Windows)
+	}
+
+	// 2. Test SubTrack-managed OAuth auto-refresh on 401 and rotated token persistence.
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parse refresh form: %v", err)
+		}
+		if r.FormValue("refresh_token") != "rt-old" {
+			t.Errorf("unexpected refresh token: %q", r.FormValue("refresh_token"))
+		}
+		_, _ = w.Write([]byte(`{"access_token":"tok-fresh","refresh_token":"rt-new","expires_in":3600}`))
+	}))
+	defer tokenSrv.Close()
+
+	managedPath := filepath.Join(t.TempDir(), "codex.json")
+	if err := os.WriteFile(managedPath, []byte(`{
+		"access_token": "tok-expired",
+		"refresh_token": "rt-old",
+		"account_id": "acc-1234",
+		"expires_at": "2026-12-13T18:00:00Z"
+	}`), 0o600); err != nil {
+		t.Fatalf("write managed codex auth: %v", err)
+	}
+
+	managedClient := providers.NewCodexClient("auto", whamSrv.URL)
+	managedClient.TokenURL = tokenSrv.URL
+	managedClient.Now = func() time.Time { return now }
+	managedClient.ManagedCredPath = managedPath
+
+	refreshed, err := managedClient.FetchUsageLimits(context.Background())
+	if err != nil {
+		t.Fatalf("FetchUsageLimits (managed refresh) failed: %v", err)
+	}
+	if !refreshed.Configured || refreshed.Source != "subtrack_oauth" || len(refreshed.Windows) != 3 {
+		t.Fatalf("unexpected refreshed codex limits: %+v", refreshed)
+	}
+	if refreshed.Windows[0].Label != "5h" || refreshed.Windows[0].Status != "HIGH_USAGE" {
+		t.Fatalf("expected 5h window HIGH_USAGE, got %+v", refreshed.Windows[0])
+	}
+	if refreshed.Windows[2].Label != "Code Review" {
+		t.Fatalf("expected Code Review window, got %+v", refreshed.Windows[2])
+	}
+	rawSaved, err := os.ReadFile(managedPath)
+	if err != nil {
+		t.Fatalf("read rotated codex creds: %v", err)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(rawSaved, &saved); err != nil || saved["refresh_token"] != "rt-new" {
+		t.Fatalf("expected rotated refresh_token saved to disk, got %s", string(rawSaved))
+	}
+}
+
+func TestGoogleAIPlanLimitsAgyAndCloudCodeFallback(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	// 1. Test `agy usage --json` parser including proto3 omitted 0% remaining_fraction
+	//    and deterministic 5h-before-weekly ordering.
+	agyJSON := []byte(`{
+		"status": "SUCCESS",
+		"command": {
+			"name": "usage",
+			"data": {
+				"groups": [
+					{
+						"name": "Gemini Models",
+						"description": "Gemini 4 models",
+						"buckets": [
+							{
+								"id": "gemini-weekly",
+								"name": "Weekly Limit Remaining",
+								"window": "weekly",
+								"remaining_fraction": 0.9338,
+								"reset_time": "2026-12-18T19:28:52Z"
+							},
+							{
+								"id": "gemini-5h",
+								"name": "Five Hour Limit Remaining",
+								"window": "5h",
+								"remaining_fraction": 0.85,
+								"reset_time": "2026-12-13T13:39:08Z"
+							}
+						]
+					},
+					{
+						"name": "Claude and GPT models",
+						"buckets": [
+							{
+								"id": "3p-5h",
+								"name": "Five Hour Limit Remaining",
+								"window": "5h",
+								"reset_time": "2026-12-13T14:00:00Z"
+							}
+						]
+					}
+				]
+			}
+		}
+	}`)
+
+	client := providers.NewGoogleAIPlanClient("auto", "")
+	client.Now = func() time.Time { return now }
+	client.RunAgyCmd = func(_ context.Context, _ string) ([]byte, error) {
+		return agyJSON, nil
+	}
+
+	res, err := client.FetchPlanLimits(context.Background())
+	if err != nil {
+		t.Fatalf("FetchPlanLimits (agy) failed: %v", err)
+	}
+	if !res.Configured || res.Source != "agy_cli" || len(res.Groups) != 2 {
+		t.Fatalf("unexpected google ai plan limits: %+v", res)
+	}
+	// 5h must be sorted ahead of weekly.
+	if res.Groups[0].Windows[0].Label != "5h" || res.Groups[0].Windows[1].Label != "Weekly" {
+		t.Fatalf("expected 5h before Weekly, got %+v", res.Groups[0].Windows)
+	}
+	// Omitted remaining_fraction with active reset_time => 0% remaining / LIMIT_REACHED.
+	if res.Groups[1].Windows[0].RemainingPct != 0 || res.Groups[1].Windows[0].Status != "LIMIT_REACHED" {
+		t.Fatalf("expected omitted remaining_fraction to map to 0%% LIMIT_REACHED, got %+v", res.Groups[1].Windows[0])
+	}
+
+	// 2. Test direct cloudcode-pa HTTP fallback with camelCase fields.
+	quotaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ya29.google-ai-test" {
+			t.Errorf("unexpected auth header: %q", r.Header.Get("Authorization"))
+		}
+		_, _ = w.Write([]byte(`{
+			"groups": [
+				{
+					"displayName": "Gemini Models",
+					"buckets": [
+						{"bucketId": "gemini-5h", "displayName": "Five Hour Limit", "window": "5h", "remainingFraction": 0.72, "resetTime": "2026-12-13T15:00:00Z"}
+					]
+				}
+			]
+		}`))
+	}))
+	defer quotaSrv.Close()
+
+	t.Setenv("GOOGLE_AI_ACCESS_TOKEN", "ya29.google-ai-test")
+	fallbackClient := providers.NewGoogleAIPlanClient("auto", "/nonexistent/agy")
+	fallbackClient.QuotaURL = quotaSrv.URL
+	fallbackClient.Now = func() time.Time { return now }
+	fallbackClient.RunAgyCmd = func(_ context.Context, _ string) ([]byte, error) {
+		return nil, os.ErrNotExist
+	}
+
+	fbRes, err := fallbackClient.FetchPlanLimits(context.Background())
+	if err != nil {
+		t.Fatalf("FetchPlanLimits (cloudcode fallback) failed: %v", err)
+	}
+	if !fbRes.Configured || fbRes.Source != "cloudcode_api" || len(fbRes.Groups) != 1 || fbRes.Groups[0].Windows[0].RemainingPct != 72 {
+		t.Fatalf("unexpected cloudcode fallback limits: %+v", fbRes)
 	}
 }

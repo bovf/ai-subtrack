@@ -78,8 +78,10 @@ func main() {
 		oai := summary.Snapshot.Pools.OpenAIAPI
 		gcp := summary.Snapshot.Pools.GCPCredits
 		colab := summary.Snapshot.Pools.ColabCCU
-		logger.Printf("synced %s (OAI=$%.2f [%s], GCP=$%.2f, Colab=%d+%d CCU, alerts=%d)",
-			statePath, oai.Remaining, oai.Status, gcp.Remaining, colab.Remaining, colab.BankedExtra, len(summary.Snapshot.Alerts))
+		codexStatus := summary.Snapshot.UsageLimits.Codex.Status
+		planStatus := summary.Snapshot.UsageLimits.GoogleAIPlan.Status
+		logger.Printf("synced %s (OAI=$%.2f [%s], GCP=$%.2f, Colab=%d+%d CCU, Codex=%s, GoogleAI=%s, alerts=%d)",
+			statePath, oai.Remaining, oai.Status, gcp.Remaining, colab.Remaining, colab.BankedExtra, codexStatus, planStatus, len(summary.Snapshot.Alerts))
 		return nil
 	}
 

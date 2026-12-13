@@ -30,6 +30,9 @@ const (
 	StatusClaimPending = "CLAIM_PENDING"
 	StatusDepleted     = "DEPLETED"
 	StatusExpiringSoon = "EXPIRING_SOON"
+	StatusHighUsage    = "HIGH_USAGE"
+	StatusLimitReached = "LIMIT_REACHED"
+	StatusUnconfigured = "UNCONFIGURED"
 )
 
 // Bucket represents a single time-bound credit grant depleted FIFO.
@@ -95,6 +98,58 @@ type GoogleAICreditsLedger struct {
 	TopUpCredits        float64   `json:"topup_credits"`
 }
 
+// UsageWindow models a single rolling or fixed rate-limit window (e.g., 5h or Weekly).
+type UsageWindow struct {
+	ID            string    `json:"id"`
+	Label         string    `json:"label"`
+	Group         string    `json:"group,omitempty"`
+	WindowSeconds int       `json:"window_seconds,omitempty"`
+	UsedPct       float64   `json:"used_pct"`
+	RemainingPct  float64   `json:"remaining_pct"`
+	ResetAt       time.Time `json:"reset_at,omitempty"`
+	Status        string    `json:"status"`
+}
+
+// CodexUsageLimits tracks ChatGPT Pro / Codex subscription rate-limit windows
+// polled from https://chatgpt.com/backend-api/wham/usage.
+type CodexUsageLimits struct {
+	Configured   bool          `json:"configured"`
+	Source       string        `json:"source,omitempty"`
+	PlanType     string        `json:"plan_type,omitempty"`
+	Allowed      bool          `json:"allowed"`
+	LimitReached bool          `json:"limit_reached"`
+	Windows      []UsageWindow `json:"windows,omitempty"`
+	Status       string        `json:"status"`
+	UpdatedAt    time.Time     `json:"updated_at,omitempty"`
+	Error        string        `json:"error,omitempty"`
+}
+
+// GoogleAIPlanGroup groups models that share 5h and weekly quota windows
+// on Google AI Ultra / Antigravity (e.g., "Gemini Models", "Claude and GPT models").
+type GoogleAIPlanGroup struct {
+	Name        string        `json:"name"`
+	Description string        `json:"description,omitempty"`
+	Windows     []UsageWindow `json:"windows,omitempty"`
+}
+
+// GoogleAIPlanLimits tracks Google AI plan subscription quota windows polled via
+// `agy usage --json` or Google Cloud Code Assist retrieveUserQuotaSummary.
+type GoogleAIPlanLimits struct {
+	Configured bool                `json:"configured"`
+	Source     string              `json:"source,omitempty"`
+	PlanTier   string              `json:"plan_tier,omitempty"`
+	Groups     []GoogleAIPlanGroup `json:"groups,omitempty"`
+	Status     string              `json:"status"`
+	UpdatedAt  time.Time           `json:"updated_at,omitempty"`
+	Error      string              `json:"error,omitempty"`
+}
+
+// UsageLimits aggregates live subscription usage limits across AI plans.
+type UsageLimits struct {
+	Codex        CodexUsageLimits   `json:"codex"`
+	GoogleAIPlan GoogleAIPlanLimits `json:"google_ai_plan"`
+}
+
 // Ledger is the durable backing model persisted to ~/.local/state/subtrack/ledger.json.
 type Ledger struct {
 	Version         int                   `json:"version"`
@@ -102,13 +157,16 @@ type Ledger struct {
 	GCP             GCPLedger             `json:"gcp_credits"`
 	Colab           ColabLedger           `json:"colab_ccu"`
 	GoogleAICredits GoogleAICreditsLedger `json:"google_ai_credits"`
+	CodexLimits     CodexUsageLimits      `json:"codex_limits,omitempty"`
+	GoogleAILimits  GoogleAIPlanLimits    `json:"google_ai_limits,omitempty"`
 }
 
 // StateSnapshot is the shared contract written atomically to ~/.local/state/subtrack/state.json.
 type StateSnapshot struct {
-	UpdatedAt time.Time `json:"updated_at"`
-	Alerts    []Alert   `json:"alerts"`
-	Pools     Pools     `json:"pools"`
+	UpdatedAt   time.Time   `json:"updated_at"`
+	Alerts      []Alert     `json:"alerts"`
+	Pools       Pools       `json:"pools"`
+	UsageLimits UsageLimits `json:"usage_limits"`
 }
 
 // Alert models an actionable user alert consumed by Noctalia Shell and the CLI/TUI.
@@ -394,6 +452,113 @@ func (l *Ledger) ApplyOpenAISpend(spentUSD float64, now time.Time) {
 func (l *Ledger) ApplyOpenAIUsage(stats OpenAIUsageStats, now time.Time) {
 	l.AdvanceCycles(now)
 	l.OpenAI.CycleUsage = stats
+}
+
+// ApplyCodexUsageLimits persists the latest polled OpenAI ChatGPT/Codex subscription rate limits.
+func (l *Ledger) ApplyCodexUsageLimits(limits CodexUsageLimits, now time.Time) {
+	nowUTC := now.UTC()
+	l.AdvanceCycles(nowUTC)
+	if limits.UpdatedAt.IsZero() && limits.Configured {
+		limits.UpdatedAt = nowUTC
+	}
+	l.CodexLimits = normalizeCodexLimits(limits)
+}
+
+// ApplyGoogleAIPlanLimits persists the latest polled Google AI Ultra / Antigravity plan limits.
+func (l *Ledger) ApplyGoogleAIPlanLimits(limits GoogleAIPlanLimits, now time.Time) {
+	nowUTC := now.UTC()
+	l.AdvanceCycles(nowUTC)
+	if limits.UpdatedAt.IsZero() && limits.Configured {
+		limits.UpdatedAt = nowUTC
+	}
+	l.GoogleAILimits = normalizeGoogleAIPlanLimits(limits)
+}
+
+// WindowStatus classifies a usage-limit window from its used percentage.
+func WindowStatus(usedPct float64) string {
+	switch {
+	case usedPct >= 99.95:
+		return StatusLimitReached
+	case usedPct >= 80.0:
+		return StatusHighUsage
+	default:
+		return StatusOK
+	}
+}
+
+func normalizeUsageWindow(w UsageWindow) UsageWindow {
+	w.UsedPct = round1(clampFloat(w.UsedPct, 0, 100))
+	w.RemainingPct = round1(clampFloat(100.0-w.UsedPct, 0, 100))
+	if w.Status == "" {
+		w.Status = WindowStatus(w.UsedPct)
+	}
+	return w
+}
+
+func normalizeCodexLimits(in CodexUsageLimits) CodexUsageLimits {
+	out := in
+	if !out.Configured {
+		out.Status = StatusUnconfigured
+		return out
+	}
+	windows := make([]UsageWindow, 0, len(in.Windows))
+	worst := StatusOK
+	if out.LimitReached || !out.Allowed {
+		worst = StatusLimitReached
+	}
+	for _, w := range in.Windows {
+		nw := normalizeUsageWindow(w)
+		windows = append(windows, nw)
+		worst = worseLimitStatus(worst, nw.Status)
+	}
+	out.Windows = windows
+	out.Status = worst
+	return out
+}
+
+func normalizeGoogleAIPlanLimits(in GoogleAIPlanLimits) GoogleAIPlanLimits {
+	out := in
+	if !out.Configured {
+		out.Status = StatusUnconfigured
+		return out
+	}
+	groups := make([]GoogleAIPlanGroup, 0, len(in.Groups))
+	worst := StatusOK
+	for _, g := range in.Groups {
+		ng := GoogleAIPlanGroup{
+			Name:        g.Name,
+			Description: g.Description,
+			Windows:     make([]UsageWindow, 0, len(g.Windows)),
+		}
+		for _, w := range g.Windows {
+			nw := normalizeUsageWindow(w)
+			ng.Windows = append(ng.Windows, nw)
+			worst = worseLimitStatus(worst, nw.Status)
+		}
+		groups = append(groups, ng)
+	}
+	out.Groups = groups
+	out.Status = worst
+	return out
+}
+
+func worseLimitStatus(a, b string) string {
+	rank := func(s string) int {
+		switch s {
+		case StatusLimitReached:
+			return 3
+		case StatusHighUsage:
+			return 2
+		case StatusOK:
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
 }
 
 // AddOpenAISpend increments OpenAI spend for the current cycle (for manual logging).
@@ -1031,6 +1196,10 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 			GCPCredits:      gcpPool,
 			ColabCCU:        colabPool,
 			GoogleAICredits: aiPool,
+		},
+		UsageLimits: UsageLimits{
+			Codex:        normalizeCodexLimits(l.CodexLimits),
+			GoogleAIPlan: normalizeGoogleAIPlanLimits(l.GoogleAILimits),
 		},
 	}
 }

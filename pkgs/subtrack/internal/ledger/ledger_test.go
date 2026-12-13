@@ -355,3 +355,56 @@ func TestSyncColabLiveBalanceReconciliation(t *testing.T) {
 			snap2.Pools.ColabCCU.Remaining, snap2.Pools.ColabCCU.BankedExtra)
 	}
 }
+
+func TestUsageLimitsPersistenceAndStatus(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	l := ledger.NewDefault(now, 1, 1, 1)
+
+	l.ApplyCodexUsageLimits(ledger.CodexUsageLimits{
+		Configured: true,
+		Source:     "pi_agent",
+		PlanType:   "prolite",
+		Allowed:    true,
+		Windows: []ledger.UsageWindow{
+			{ID: "primary", Label: "Weekly", WindowSeconds: 604800, UsedPct: 26, ResetAt: now.Add(5 * 24 * time.Hour)},
+		},
+	}, now)
+
+	l.ApplyGoogleAIPlanLimits(ledger.GoogleAIPlanLimits{
+		Configured: true,
+		Source:     "agy_cli",
+		PlanTier:   "Google AI Ultra",
+		Groups: []ledger.GoogleAIPlanGroup{
+			{
+				Name: "Gemini Models",
+				Windows: []ledger.UsageWindow{
+					{ID: "gemini-5h", Label: "5h", WindowSeconds: 18000, UsedPct: 85.4, ResetAt: now.Add(3 * time.Hour)},
+					{ID: "gemini-weekly", Label: "Weekly", WindowSeconds: 604800, UsedPct: 6.6, ResetAt: now.Add(5 * 24 * time.Hour)},
+				},
+			},
+		},
+	}, now)
+
+	tmpDir := t.TempDir()
+	ledgerPath := filepath.Join(tmpDir, "ledger.json")
+	statePath := filepath.Join(tmpDir, "state.json")
+
+	snap, err := state.SaveAll(ledgerPath, statePath, l, now)
+	if err != nil {
+		t.Fatalf("SaveAll failed: %v", err)
+	}
+	if snap.UsageLimits.Codex.Status != ledger.StatusOK || snap.UsageLimits.Codex.Windows[0].RemainingPct != 74 {
+		t.Fatalf("unexpected codex snapshot: %+v", snap.UsageLimits.Codex)
+	}
+	if snap.UsageLimits.GoogleAIPlan.Status != ledger.StatusHighUsage || snap.UsageLimits.GoogleAIPlan.Groups[0].Windows[0].RemainingPct != 14.6 {
+		t.Fatalf("unexpected google ai plan snapshot: %+v", snap.UsageLimits.GoogleAIPlan)
+	}
+
+	loaded, err := state.LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState failed: %v", err)
+	}
+	if !loaded.UsageLimits.Codex.Configured || !loaded.UsageLimits.GoogleAIPlan.Configured {
+		t.Fatalf("expected usage_limits round-trip preserved: %+v", loaded.UsageLimits)
+	}
+}

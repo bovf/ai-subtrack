@@ -88,3 +88,63 @@ func TestRenderTablePlainAndWatchCursor(t *testing.T) {
 		t.Errorf("expected watch cursor on GCP Ultra row:\n%s", watch)
 	}
 }
+
+func TestRenderTableIncludesSubscriptionUsageLimits(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	snap := ledger.StateSnapshot{
+		UpdatedAt: now,
+		Pools: ledger.Pools{
+			OpenAIAPI: ledger.OpenAIPool{Label: "OpenAI API", Remaining: 100, Total: 100, ResetAt: now.Add(12 * 24 * time.Hour), DaysLeft: 12, Claimed: true, Status: ledger.StatusOK},
+			GCPCredits: ledger.GCPPool{Label: "GCP Ultra", Remaining: 40, Total: 40, NextExpiryAt: now.AddDate(1, 0, 0), Claimed: true, Status: ledger.StatusOK},
+			ColabCCU:   ledger.ColabPool{Label: "Colab CCUs", Remaining: 2000, Total: 2000, NextExpiryAt: now.Add(90 * 24 * time.Hour), Claimed: true, Status: ledger.StatusOK},
+		},
+		UsageLimits: ledger.UsageLimits{
+			Codex: ledger.CodexUsageLimits{
+				Configured: true,
+				PlanType:   "prolite",
+				Allowed:    true,
+				Status:     ledger.StatusOK,
+				Windows: []ledger.UsageWindow{
+					{ID: "primary", Label: "Weekly", UsedPct: 26, RemainingPct: 74, ResetAt: now.Add(6*24*time.Hour + 2*time.Hour), Status: ledger.StatusOK},
+				},
+			},
+			GoogleAIPlan: ledger.GoogleAIPlanLimits{
+				Configured: true,
+				PlanTier:   "Google AI Ultra",
+				Status:     ledger.StatusHighUsage,
+				Groups: []ledger.GoogleAIPlanGroup{
+					{
+						Name: "Gemini Models",
+						Windows: []ledger.UsageWindow{
+							{ID: "gemini-5h", Label: "5h", UsedPct: 85, RemainingPct: 15, ResetAt: now.Add(2*time.Hour + 15*time.Minute), Status: ledger.StatusHighUsage},
+							{ID: "gemini-weekly", Label: "Weekly", UsedPct: 6.6, RemainingPct: 93.4, ResetAt: now.Add(5*24*time.Hour + 9*time.Hour), Status: ledger.StatusOK},
+						},
+					},
+					{
+						Name: "Claude and GPT models",
+						Windows: []ledger.UsageWindow{
+							{ID: "3p-5h", Label: "5h", UsedPct: 0, RemainingPct: 100, Status: ledger.StatusOK},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	out := tui.RenderTable(snap, now, -1, false)
+	for _, needle := range []string{
+		"SUBSCRIPTION USAGE LIMITS",
+		"Codex (Pro Lite)",
+		"74.0%",
+		"26.0%",
+		"Google AI · Gemini",
+		"15.0%",
+		"! HIGH USAGE",
+		"Google AI · Claude & GPT",
+		"100.0%",
+	} {
+		if !strings.Contains(out, needle) {
+			t.Errorf("RenderTable missing usage limit %q:\n%s", needle, out)
+		}
+	}
+}
