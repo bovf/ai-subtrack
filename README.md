@@ -148,7 +148,10 @@ noctalia msg plugins source add local path /path/to/ai-subtrack/pkgs
 noctalia msg plugins enable local/noctalia-subtrack
 ```
 
-Then add the **AI SubTrack** widget (`local/noctalia-subtrack:bar`) to your Noctalia bar in Settings (or toggle the panel directly with `noctalia msg panel-toggle local/noctalia-subtrack:panel`).
+Then add the **AI SubTrack** widget (`local/noctalia-subtrack:bar`) to your Noctalia bar in Settings (or toggle the panels directly):
+
+- Popout dashboard: `noctalia msg panel-toggle local/noctalia-subtrack:panel` (left-click bar pill)
+- Settings window (billing cycle, masked OpenAI Admin API key, GCP mode, terminal command): `noctalia msg panel-toggle local/noctalia-subtrack:settings` (right-click bar pill or click the `⚙` icon in the panel header)
 
 Verify manifest & Luau health anytime with:
 

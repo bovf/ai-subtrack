@@ -5,6 +5,7 @@
 
 local STATE_PATH = "~/.local/state/subtrack/state.json"
 local PANEL_ID = "local/noctalia-subtrack:panel"
+local SETTINGS_PANEL_ID = "local/noctalia-subtrack:settings"
 local POLL_MS = 10000
 local STALE_AFTER_SEC = 45 * 60
 
@@ -337,4 +338,8 @@ end
 
 function onClick()
   noctalia.togglePanel(PANEL_ID)
+end
+
+function onRightClick()
+  noctalia.togglePanel(SETTINGS_PANEL_ID)
 end

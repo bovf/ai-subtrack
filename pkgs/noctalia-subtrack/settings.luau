@@ -1,0 +1,542 @@
+--!nonstrict
+-- AI SubTrack Settings Window (Noctalia Shell Plugin API v3)
+-- Centered floating panel for editing ~/.config/subtrack/config.toml:
+-- OpenAI billing cycle start day, Admin API key (masked), GCP billing mode,
+-- and terminal command for launching `subtrack -w`.
+
+local CONFIG_DIR = "~/.config/subtrack"
+local CONFIG_PATH = "~/.config/subtrack/config.toml"
+
+-- Noctalia flat dark-surface palette
+local CARD_BG = "#1E1E24"
+local BORDER = "#2E2E34"
+local EMERALD = "#30D158"
+local AMBER = "#FF9F0A"
+local RED = "#FF453A"
+local TEXT_PRIMARY = "#F2F2F7"
+local TEXT_MUTED = "#9A9AA6"
+
+local GCP_MODES = { "manual", "bigquery" }
+local GCP_MODE_LABELS = { "Manual (CLI logging)", "BigQuery Export" }
+
+-- Form state
+local formRev = 0
+local keyFieldRev = 0
+local showApiKey = false
+local envKeyPresent = false
+
+local openaiApiKey = ""
+local openaiCycleDay = "1"
+local openaiBaseUrl = ""
+local gcpModeIndex = 0 -- 0 = manual, 1 = bigquery
+local gcpBqTable = ""
+local gcpCycleDay = "1"
+local colabCycleDay = "1"
+local terminalCmd = "foot -e subtrack -w"
+local gpuRates: { [string]: string } = {
+  t4 = "1.9",
+  l4 = "4.8",
+  g4 = "6.5",
+  a100 = "14.0",
+}
+
+local statusError: string? = nil
+local statusInfo: string? = nil
+local saving = false
+
+local function trim(s: string): string
+  return (string.match(s, "^%s*(.-)%s*$") or "")
+end
+
+local function stripComment(line: string): string
+  local inDouble = false
+  local inSingle = false
+  local escaped = false
+  for i = 1, #line do
+    local ch = string.sub(line, i, i)
+    if escaped then
+      escaped = false
+    elseif inDouble then
+      if ch == "\\" then
+        escaped = true
+      elseif ch == '"' then
+        inDouble = false
+      end
+    elseif inSingle then
+      if ch == "'" then
+        inSingle = false
+      end
+    else
+      if ch == '"' then
+        inDouble = true
+      elseif ch == "'" then
+        inSingle = true
+      elseif ch == "#" then
+        return string.sub(line, 1, i - 1)
+      end
+    end
+  end
+  return line
+end
+
+local function unquoteTomlString(raw: string): string?
+  local t = trim(raw)
+  if #t >= 2 and string.sub(t, 1, 1) == '"' and string.sub(t, -1) == '"' then
+    local inner = string.sub(t, 2, -2)
+    inner = string.gsub(inner, '\\"', '"')
+    inner = string.gsub(inner, "\\\\", "\\")
+    return inner
+  end
+  if #t >= 2 and string.sub(t, 1, 1) == "'" and string.sub(t, -1) == "'" then
+    return string.sub(t, 2, -2)
+  end
+  return nil
+end
+
+local function quoteTomlString(s: string): string
+  local cleaned = string.gsub(s, "[\r\n]", "")
+  cleaned = string.gsub(cleaned, "\\", "\\\\")
+  cleaned = string.gsub(cleaned, '"', '\\"')
+  return '"' .. cleaned .. '"'
+end
+
+local function resetDefaults()
+  openaiApiKey = ""
+  openaiCycleDay = "1"
+  openaiBaseUrl = ""
+  gcpModeIndex = 0
+  gcpBqTable = ""
+  gcpCycleDay = "1"
+  colabCycleDay = "1"
+  terminalCmd = "foot -e subtrack -w"
+  gpuRates = {
+    t4 = "1.9",
+    l4 = "4.8",
+    g4 = "6.5",
+    a100 = "14.0",
+  }
+end
+
+local function loadConfigFromDisk()
+  resetDefaults()
+
+  local envVal = noctalia.getenv("OPENAI_ADMIN_KEY")
+  envKeyPresent = (type(envVal) == "string" and trim(envVal) ~= "")
+
+  local content = noctalia.readFile(CONFIG_PATH)
+  if type(content) ~= "string" or content == "" then
+    return
+  end
+
+  local section = ""
+  for rawLine in string.gmatch(content, "[^\r\n]+") do
+    local line = trim(stripComment(rawLine))
+    if line ~= "" then
+      local sec = string.match(line, "^%[([^%]]+)%]$")
+      if sec then
+        section = string.lower(trim(sec))
+      else
+        local k, v = string.match(line, "^([%w_%-]+)%s*=%s*(.+)$")
+        if k and v then
+          local key = string.lower(trim(k))
+          local val = trim(v)
+          if section == "colab_gpu_rates" or section == "gpu_rates" then
+            if tonumber(val) then
+              gpuRates[key] = val
+            end
+          else
+            local full = section ~= "" and (section .. "." .. key) or key
+            if full == "openai_admin_key" or full == "openai.admin_key" then
+              openaiApiKey = unquoteTomlString(val) or ""
+            elseif full == "openai_base_url" or full == "openai.base_url" then
+              openaiBaseUrl = unquoteTomlString(val) or ""
+            elseif full == "openai_cycle_start_day" or full == "openai.cycle_start_day" then
+              local n = tonumber(val)
+              if n then
+                openaiCycleDay = tostring(math.floor(n))
+              end
+            elseif full == "gcp_billing_mode" or full == "gcp.billing_mode" then
+              local mode = string.lower(trim(unquoteTomlString(val) or "manual"))
+              gcpModeIndex = mode == "bigquery" and 1 or 0
+            elseif full == "gcp_bq_table" or full == "gcp.bq_table" then
+              gcpBqTable = trim(unquoteTomlString(val) or "")
+            elseif full == "gcp_cycle_start_day" or full == "gcp.cycle_start_day" then
+              local n = tonumber(val)
+              if n then
+                gcpCycleDay = tostring(math.floor(n))
+              end
+            elseif full == "colab_cycle_start_day" or full == "colab.cycle_start_day" then
+              local n = tonumber(val)
+              if n then
+                colabCycleDay = tostring(math.floor(n))
+              end
+            elseif full == "terminal_cmd" then
+              local s = trim(unquoteTomlString(val) or "")
+              if s ~= "" then
+                terminalCmd = s
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+local function buildConfigToml(): (string?, string?)
+  local dayNum = tonumber(trim(openaiCycleDay))
+  if not dayNum or dayNum ~= math.floor(dayNum) or dayNum < 1 or dayNum > 28 then
+    return nil, "OpenAI cycle start day must be an integer between 1 and 28."
+  end
+
+  local gcpDayNum = tonumber(trim(gcpCycleDay)) or 1
+  if gcpDayNum < 1 or gcpDayNum > 28 then
+    gcpDayNum = 1
+  end
+  local colabDayNum = tonumber(trim(colabCycleDay)) or 1
+  if colabDayNum < 1 or colabDayNum > 28 then
+    colabDayNum = 1
+  end
+
+  local term = trim(terminalCmd)
+  if term == "" then
+    return nil, "Terminal command cannot be empty (e.g. foot -e subtrack -w)."
+  end
+
+  local gcpMode = GCP_MODES[gcpModeIndex + 1] or "manual"
+  local bqTable = trim(gcpBqTable)
+  if gcpMode == "bigquery" and bqTable ~= "" then
+    if not string.match(bqTable, "^[%w_%-]+%.[%w_]+%.[%w_%-]+$") then
+      return nil, "BigQuery table must look like project.dataset.table."
+    end
+  end
+
+  local lines = {
+    "# ai-subtrack configuration (~/.config/subtrack/config.toml)",
+    "# Environment variable OPENAI_ADMIN_KEY overrides openai_admin_key below.",
+    "",
+    "openai_admin_key = " .. quoteTomlString(trim(openaiApiKey)),
+    "openai_cycle_start_day = " .. tostring(dayNum),
+  }
+  if trim(openaiBaseUrl) ~= "" then
+    table.insert(lines, "openai_base_url = " .. quoteTomlString(trim(openaiBaseUrl)))
+  end
+
+  table.insert(lines, "")
+  table.insert(lines, '# GCP billing mode: "manual" or "bigquery"')
+  table.insert(lines, "gcp_billing_mode = " .. quoteTomlString(gcpMode))
+  table.insert(lines, "gcp_bq_table = " .. quoteTomlString(bqTable))
+  table.insert(lines, "gcp_cycle_start_day = " .. tostring(math.floor(gcpDayNum)))
+  table.insert(lines, "")
+  table.insert(lines, "colab_cycle_start_day = " .. tostring(math.floor(colabDayNum)))
+  table.insert(lines, "")
+  table.insert(lines, "# Command used by Noctalia Shell to launch the watch TUI")
+  table.insert(lines, "terminal_cmd = " .. quoteTomlString(term))
+  table.insert(lines, "")
+  table.insert(lines, "# Configurable Google Colab GPU burn rates (CCU / hour)")
+  table.insert(lines, "[colab_gpu_rates]")
+
+  local rateKeys: { string } = {}
+  for k, _ in pairs(gpuRates) do
+    table.insert(rateKeys, k)
+  end
+  table.sort(rateKeys)
+  for _, k in ipairs(rateKeys) do
+    table.insert(lines, k .. " = " .. gpuRates[k])
+  end
+  table.insert(lines, "")
+
+  return table.concat(lines, "\n"), nil
+end
+
+local function bumpSharedRevision()
+  local rev = noctalia.state.get("subtrack.rev")
+  local n = type(rev) == "number" and rev or 0
+  noctalia.state.set("subtrack.rev", n + 1)
+end
+
+local function fieldLabel(text: string, hint: string?)
+  if hint and hint ~= "" then
+    return ui.row({ justify = "space_between", align = "center" }, {
+      ui.label({ text = text, fontSize = 11, fontWeight = "medium", color = TEXT_PRIMARY }),
+      ui.label({ text = hint, fontSize = 10, color = TEXT_MUTED }),
+    })
+  end
+  return ui.label({ text = text, fontSize = 11, fontWeight = "medium", color = TEXT_PRIMARY })
+end
+
+local function render()
+  local isBigQuery = (gcpModeIndex == 1)
+
+  local gcpCardChildren: { any } = {
+    ui.label({ text = "Google Cloud Billing", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
+    fieldLabel("Billing Mode", nil),
+    ui.select({
+      key = "gcp-mode-" .. tostring(formRev),
+      options = GCP_MODE_LABELS,
+      selectedIndex = gcpModeIndex,
+      controlSize = "sm",
+      onChange = "onGcpModeChanged",
+    }),
+  }
+
+  if isBigQuery then
+    table.insert(gcpCardChildren, fieldLabel("BigQuery Export Table", "project.dataset.table"))
+    table.insert(gcpCardChildren, ui.input({
+      key = "gcp-bq-" .. tostring(formRev),
+      value = gcpBqTable,
+      placeholder = "my-proj.billing.gcp_billing_export_v1_XXXXXX",
+      fontSize = 12,
+      controlSize = "sm",
+      onChange = "onGcpBqChanged",
+      onSubmit = "onSaveClicked",
+    }))
+  end
+
+  local apiKeyHint = envKeyPresent and "OPENAI_ADMIN_KEY env set" or "saved chmod 600"
+  local apiKeyPlaceholder = envKeyPresent and "Overridden by OPENAI_ADMIN_KEY env var" or "sk-admin-..."
+
+  local children: { any } = {
+    -- Header
+    ui.row({ justify = "space_between", align = "center" }, {
+      ui.column({ gap = 2 }, {
+        ui.label({ text = "AI SUBTRACK SETTINGS", fontSize = 12, fontWeight = "bold", color = TEXT_PRIMARY }),
+        ui.label({ text = CONFIG_PATH, fontSize = 10, color = TEXT_MUTED }),
+      }),
+      ui.button({
+        glyph = "x",
+        glyphSize = 13,
+        width = 26,
+        height = 26,
+        variant = "ghost",
+        tooltip = "Close settings",
+        onClick = "onCancelClicked",
+      }),
+    }),
+
+    -- Card 1: OpenAI Pro
+    ui.column({
+      fill = CARD_BG,
+      border = BORDER,
+      borderWidth = 1,
+      radius = 8,
+      padding = 12,
+      gap = 8,
+      align = "stretch",
+    }, {
+      ui.row({ justify = "space_between", align = "center" }, {
+        ui.label({ text = "OpenAI Pro ($100/mo)", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
+        envKeyPresent
+          and ui.label({ text = "● Env Key Active", fontSize = 10, fontWeight = "medium", color = EMERALD })
+          or ui.label({ text = "GET /v1/organization/costs", fontSize = 10, color = TEXT_MUTED }),
+      }),
+      fieldLabel("Billing Cycle Start Day", "1 – 28"),
+      ui.input({
+        key = "oai-day-" .. tostring(formRev),
+        value = openaiCycleDay,
+        placeholder = "19",
+        fontSize = 12,
+        controlSize = "sm",
+        onChange = "onCycleDayChanged",
+        onSubmit = "onSaveClicked",
+      }),
+      fieldLabel("OpenAI Admin API Key", apiKeyHint),
+      ui.row({ gap = 6, align = "center" }, {
+        ui.input({
+          key = "oai-key-" .. tostring(formRev) .. "-" .. tostring(keyFieldRev),
+          value = openaiApiKey,
+          placeholder = apiKeyPlaceholder,
+          password = not showApiKey,
+          fontSize = 12,
+          controlSize = "sm",
+          flexGrow = 1,
+          onChange = "onApiKeyChanged",
+          onSubmit = "onSaveClicked",
+        }),
+        ui.button({
+          text = showApiKey and "Hide" or "Show",
+          fontSize = 11,
+          height = 32,
+          variant = "outline",
+          onClick = "onToggleShowKey",
+        }),
+      }),
+    }),
+
+    -- Card 2: GCP Billing
+    ui.column({
+      fill = CARD_BG,
+      border = BORDER,
+      borderWidth = 1,
+      radius = 8,
+      padding = 12,
+      gap = 8,
+      align = "stretch",
+    }, gcpCardChildren),
+
+    -- Card 3: Terminal
+    ui.column({
+      fill = CARD_BG,
+      border = BORDER,
+      borderWidth = 1,
+      radius = 8,
+      padding = 12,
+      gap = 8,
+      align = "stretch",
+    }, {
+      ui.label({ text = "Watch TUI Launcher", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
+      fieldLabel("Terminal Command", "used by [Open TUI]"),
+      ui.input({
+        key = "term-cmd-" .. tostring(formRev),
+        value = terminalCmd,
+        placeholder = "foot -e subtrack -w",
+        fontSize = 12,
+        controlSize = "sm",
+        onChange = "onTerminalCmdChanged",
+        onSubmit = "onSaveClicked",
+      }),
+    }),
+  }
+
+  if statusError then
+    table.insert(children, ui.label({
+      text = statusError,
+      fontSize = 11,
+      fontWeight = "medium",
+      color = RED,
+      maxLines = 2,
+    }))
+  elseif statusInfo then
+    table.insert(children, ui.label({
+      text = statusInfo,
+      fontSize = 11,
+      color = AMBER,
+      maxLines = 2,
+    }))
+  end
+
+  table.insert(children, ui.row({ gap = 8, justify = "end", align = "center" }, {
+    ui.button({
+      text = "Cancel",
+      fontSize = 12,
+      height = 32,
+      variant = "outline",
+      enabled = not saving,
+      onClick = "onCancelClicked",
+    }),
+    ui.button({
+      text = saving and "Saving..." or "Save & Sync",
+      fontSize = 12,
+      height = 32,
+      variant = "primary",
+      enabled = not saving,
+      onClick = "onSaveClicked",
+    }),
+  }))
+
+  panel.render(ui.scroll({
+    flexGrow = 1,
+    gap = 10,
+    align = "stretch",
+  }, children))
+end
+
+-- ── Input & Button Handlers (named globals for plugin_api = 3) ──────────────
+
+function onCycleDayChanged(val)
+  openaiCycleDay = val or ""
+  statusError = nil
+end
+
+function onApiKeyChanged(val)
+  openaiApiKey = val or ""
+  statusError = nil
+end
+
+function onToggleShowKey()
+  showApiKey = not showApiKey
+  keyFieldRev = keyFieldRev + 1
+  render()
+end
+
+function onGcpModeChanged(idx, _text)
+  gcpModeIndex = tonumber(idx) or 0
+  statusError = nil
+  render()
+end
+
+function onGcpBqChanged(val)
+  gcpBqTable = val or ""
+  statusError = nil
+end
+
+function onTerminalCmdChanged(val)
+  terminalCmd = val or ""
+  statusError = nil
+end
+
+function onCancelClicked()
+  panel.close()
+end
+
+function onSaveClicked()
+  if saving then
+    return
+  end
+
+  local tomlText, valErr = buildConfigToml()
+  if not tomlText then
+    statusError = valErr or "Invalid configuration."
+    render()
+    return
+  end
+
+  local okDir, dirErr = noctalia.mkdirAll(CONFIG_DIR)
+  if not okDir then
+    statusError = "Failed to create config dir: " .. tostring(dirErr)
+    render()
+    return
+  end
+
+  local okWrite, writeErr = noctalia.writeFile(CONFIG_PATH, tomlText)
+  if not okWrite then
+    statusError = "Failed to write config.toml: " .. tostring(writeErr)
+    render()
+    return
+  end
+
+  saving = true
+  statusError = nil
+  statusInfo = "Saved config.toml — running subtrack sync..."
+  render()
+
+  -- Restrict permissions to 0600 (API key protection) and sync immediately.
+  noctalia.runAsync('chmod 600 "$HOME/.config/subtrack/config.toml" && subtrack sync', function(res)
+    saving = false
+    if res and res.exitCode == 0 then
+      statusInfo = nil
+      bumpSharedRevision()
+      noctalia.notify("AI SubTrack", "Settings saved to config.toml and synced.")
+      panel.close()
+    else
+      statusInfo = nil
+      local errDetail = (res and res.stderr and trim(res.stderr) ~= "") and trim(res.stderr) or "subtrack sync failed"
+      statusError = "Saved config, but sync failed: " .. errDetail
+      bumpSharedRevision()
+      render()
+    end
+  end, 30000)
+end
+
+-- ── Panel Lifecycle ─────────────────────────────────────────────────────────
+
+function onOpen(_context)
+  showApiKey = false
+  saving = false
+  statusError = nil
+  statusInfo = nil
+  loadConfigFromDisk()
+  formRev = formRev + 1
+  keyFieldRev = keyFieldRev + 1
+  render()
+end

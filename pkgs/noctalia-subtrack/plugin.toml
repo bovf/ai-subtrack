@@ -21,3 +21,11 @@ height = 480
 placement = "attached"
 position = "auto"
 open_near_click = true
+
+[[panel]]
+id = "settings"
+entry = "settings.luau"
+width = 420
+height = 510
+placement = "floating"
+position = "center"

@@ -5,6 +5,7 @@
 
 local STATE_PATH = "~/.local/state/subtrack/state.json"
 local CONFIG_PATH = "~/.config/subtrack/config.toml"
+local SETTINGS_PANEL_ID = "local/noctalia-subtrack:settings"
 local POLL_MS = 10000
 local STALE_AFTER_SEC = 45 * 60
 
@@ -283,6 +284,15 @@ local function renderHeader(syncText: string, stale: boolean)
         fontSize = 12,
         tooltip = "Run subtrack sync",
         onClick = "onRefreshClicked",
+      }),
+      ui.button({
+        glyph = "settings",
+        glyphSize = 13,
+        variant = "outline",
+        width = 26,
+        height = 24,
+        tooltip = "Open SubTrack settings",
+        onClick = "onOpenSettingsClicked",
       }),
     }),
   })
@@ -637,6 +647,11 @@ function onOpenTuiClicked()
     noctalia.runInTerminal("subtrack -w")
   end
   panel.close()
+end
+
+function onOpenSettingsClicked()
+  panel.close()
+  noctalia.togglePanel(SETTINGS_PANEL_ID)
 end
 
 -- ── Panel lifecycle & shared state synchronization ──────────────────────────
