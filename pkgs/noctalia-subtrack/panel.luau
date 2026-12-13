@@ -268,20 +268,21 @@ local function renderHeader(syncText: string, stale: boolean)
         border = BORDER,
         borderWidth = 1,
         radius = 6,
-        paddingH = 6,
-        paddingV = 2,
-        gap = 4,
+        height = 26,
+        paddingH = 8,
+        gap = 5,
         align = "center",
       }, {
-        ui.label({ text = "●", fontSize = 9, color = dotColor }),
+        ui.box({ width = 6, height = 6, radius = 3, fill = dotColor }),
         ui.label({ text = syncText, fontSize = 10, color = stale and AMBER or TEXT_MUTED }),
       }),
       ui.button({
-        text = "↻",
+        glyph = "refresh",
+        glyphSize = 13,
         variant = "outline",
-        width = 26,
-        height = 24,
-        fontSize = 12,
+        contentAlign = "center",
+        width = 28,
+        height = 26,
         tooltip = "Run subtrack sync",
         onClick = "onRefreshClicked",
       }),
@@ -289,8 +290,9 @@ local function renderHeader(syncText: string, stale: boolean)
         glyph = "settings",
         glyphSize = 13,
         variant = "outline",
-        width = 26,
-        height = 24,
+        contentAlign = "center",
+        width = 28,
+        height = 26,
         tooltip = "Open SubTrack settings",
         onClick = "onOpenSettingsClicked",
       }),
@@ -453,7 +455,7 @@ end
 local function renderClaimDrawer(alert: any)
   local title = safeStr(alert.title, "Manual Claim Pending · $100 OpenAI API Grant")
   local id = safeStr(alert.id, "oai_claim")
-  local claimLabel = id == "gcp_claim" and "✓ Mark GCP Claimed" or "✓ Mark OpenAI Claimed"
+  local claimLabel = id == "gcp_claim" and "Mark GCP Claimed" or "Mark OpenAI Claimed"
 
   return ui.column({
     fill = AMBER_BG,
@@ -478,19 +480,82 @@ local function renderClaimDrawer(alert: any)
     ui.row({ gap = 6, align = "center" }, {
       ui.button({
         text = claimLabel,
+        glyph = "check",
+        glyphSize = 12,
         variant = "primary",
+        contentAlign = "center",
         height = 30,
         fontSize = 11,
         flexGrow = 1,
         onClick = "onClaimClicked",
       }),
       ui.button({
-        text = "↗ Open Billing",
+        text = "Billing",
+        glyph = "external-link",
+        glyphSize = 12,
         variant = "outline",
+        contentAlign = "center",
         height = 30,
         fontSize = 11,
         onClick = "onOpenBillingClicked",
       }),
+    }),
+  })
+end
+
+local function renderStatusCard(oai: any, colab: any)
+  local oaiStatus = safeStr(oai.status, "OK")
+  local oaiRem = safeNum(oai.remaining, 0)
+  local oaiDays = math.max(0, math.floor(safeNum(oai.days_left, 0)))
+
+  local headlineIcon = "check"
+  local headlineColor = EMERALD
+  local headlineText = "All subscription grants active"
+  if oaiStatus == "UNDER_BURNING" then
+    headlineIcon = "alert-triangle"
+    headlineColor = AMBER
+    headlineText = string.format("Under-burning · $%.2f left (%dd)", oaiRem, oaiDays)
+  end
+
+  local fifoText = ""
+  local buckets = safeTable(colab.buckets)
+  if buckets and #buckets > 0 then
+    local parts: { string } = {}
+    for _, b in ipairs(buckets) do
+      if type(b) == "table" then
+        local rem = safeNum(b.remaining, 0)
+        local exp = formatMonthYear(b.expires_at)
+        table.insert(parts, string.format("%s CCU (%s)", formatCommaInt(rem), exp))
+      end
+    end
+    fifoText = "FIFO: " .. table.concat(parts, " → ")
+  else
+    fifoText = string.format("FIFO: %s CCU (%s)", formatCommaInt(safeNum(colab.remaining, 0)), formatMonthYear(colab.next_expiry_at))
+  end
+
+  return ui.column({
+    fill = CARD_BG,
+    border = BORDER,
+    borderWidth = 1,
+    radius = 8,
+    padding = 10,
+    gap = 4,
+    align = "stretch",
+  }, {
+    ui.row({ gap = 6, align = "center" }, {
+      ui.glyph({ name = headlineIcon, size = 13, color = headlineColor }),
+      ui.label({
+        text = headlineText,
+        fontSize = 11,
+        fontWeight = "semibold",
+        color = headlineColor,
+      }),
+    }),
+    ui.label({
+      text = fifoText,
+      fontSize = 10,
+      color = TEXT_MUTED,
+      maxLines = 2,
     }),
   })
 end
@@ -504,14 +569,18 @@ local function renderFooter()
       fontSize = 12,
       height = 32,
       variant = "secondary",
+      contentAlign = "center",
       flexGrow = 1,
       onClick = "onOpenTuiClicked",
     }),
     ui.button({
-      text = "↻ Refresh",
+      text = "Refresh",
+      glyph = "refresh",
+      glyphSize = 13,
       fontSize = 12,
       height = 32,
       variant = "outline",
+      contentAlign = "center",
       flexGrow = 1,
       onClick = "onRefreshClicked",
     }),
@@ -548,6 +617,7 @@ local function render()
     if busyMessage then
       table.insert(rootChildren, ui.label({ text = busyMessage, fontSize = 11, color = AMBER }))
     end
+    table.insert(rootChildren, ui.spacer({ flexGrow = 1 }))
     table.insert(rootChildren, renderFooter())
     panel.render(ui.column({
       flexGrow = 1,
@@ -570,6 +640,8 @@ local function render()
   local alert = firstAlert()
   if alert then
     table.insert(rootChildren, renderClaimDrawer(alert))
+  else
+    table.insert(rootChildren, renderStatusCard(oai, colab))
   end
 
   if busyMessage then
@@ -580,6 +652,7 @@ local function render()
     }))
   end
 
+  table.insert(rootChildren, ui.spacer({ flexGrow = 1 }))
   table.insert(rootChildren, renderFooter())
 
   panel.render(ui.column({

@@ -207,7 +207,6 @@ local function render()
       borderWidth = 1,
       radius = 8,
       paddingH = 8,
-      paddingV = 3,
       gap = 5,
       align = "center",
     }, {
@@ -280,7 +279,6 @@ local function render()
       borderWidth = 1,
       radius = 8,
       paddingH = 8,
-      paddingV = 3,
       gap = 5,
       align = "center",
     }, {
@@ -319,7 +317,6 @@ local function render()
     borderWidth = 1,
     radius = 8,
     paddingH = 8,
-    paddingV = 3,
     gap = 5,
     align = "center",
   }, children))

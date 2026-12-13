@@ -285,10 +285,13 @@ local function render()
     ui.row({ justify = "space_between", align = "center" }, {
       ui.label({ text = "Google Cloud Billing", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
       ui.button({
-        text = isBigQuery and "↗ BQ Export" or "↗ GCP Billing",
+        text = isBigQuery and "BQ Export" or "GCP Billing",
+        glyph = "external-link",
+        glyphSize = 11,
         fontSize = 10,
-        height = 22,
+        height = 24,
         variant = "ghost",
+        contentAlign = "center",
         tooltip = isBigQuery and "Open Google Cloud BigQuery Billing Export" or "Open Google Cloud Billing Console",
         onClick = "onOpenGcpBilling",
       }),
@@ -333,12 +336,18 @@ local function render()
       ui.row({ justify = "space_between", align = "center" }, {
         ui.label({ text = "OpenAI Pro ($100/mo)", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
         envKeyPresent
-          and ui.label({ text = "● Env Key Active", fontSize = 10, fontWeight = "medium", color = EMERALD })
+          and ui.row({ gap = 5, align = "center" }, {
+            ui.box({ width = 6, height = 6, radius = 3, fill = EMERALD }),
+            ui.label({ text = "Env Key Active", fontSize = 10, fontWeight = "medium", color = EMERALD }),
+          })
           or ui.button({
-            text = "↗ Billing Cycle",
+            text = "Billing Cycle",
+            glyph = "external-link",
+            glyphSize = 11,
             fontSize = 10,
-            height = 22,
+            height = 24,
             variant = "ghost",
+            contentAlign = "center",
             tooltip = "Open OpenAI Billing Overview to check renewal day",
             onClick = "onOpenOpenAIBilling",
           }),
@@ -356,10 +365,13 @@ local function render()
       ui.row({ justify = "space_between", align = "center" }, {
         ui.label({ text = "OpenAI Admin API Key", fontSize = 11, fontWeight = "medium", color = TEXT_PRIMARY }),
         ui.button({
-          text = "↗ Get Admin Key",
+          text = "Get Admin Key",
+          glyph = "external-link",
+          glyphSize = 11,
           fontSize = 10,
-          height = 22,
+          height = 24,
           variant = "outline",
+          contentAlign = "center",
           tooltip = "Open platform.openai.com Admin Keys page (requires Org Owner sk-admin-...)",
           onClick = "onOpenOpenAIAdminKeys",
         }),
@@ -378,9 +390,12 @@ local function render()
         }),
         ui.button({
           text = showApiKey and "Hide" or "Show",
+          glyph = "eye",
+          glyphSize = 12,
           fontSize = 11,
           height = 32,
           variant = "outline",
+          contentAlign = "center",
           onClick = "onToggleShowKey",
         }),
       }),
@@ -427,18 +442,19 @@ local function render()
   }
 
   local rootChildren: { any } = {
-    -- Pinned Header (never clipped by scroll)
+    -- Pinned Header
     ui.row({ justify = "space_between", align = "center" }, {
       ui.column({ gap = 2 }, {
         ui.label({ text = "AI SUBTRACK SETTINGS", fontSize = 12, fontWeight = "bold", color = TEXT_PRIMARY }),
         ui.label({ text = CONFIG_PATH, fontSize = 10, color = TEXT_MUTED }),
       }),
       ui.button({
-        glyph = "x",
+        glyph = "close",
         glyphSize = 13,
-        width = 26,
+        width = 28,
         height = 26,
         variant = "ghost",
+        contentAlign = "center",
         tooltip = "Close settings",
         onClick = "onCancelClicked",
       }),
