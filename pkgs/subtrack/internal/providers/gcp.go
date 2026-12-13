@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -18,21 +17,25 @@ import (
 
 var validBQTableRe = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+$`)
 
-// GCPClient reads GCP billing spend via BigQuery export (CLI or REST) or manual fallback.
+// GCPClient reads GCP billing spend & promotional credit drawdowns via BigQuery export
+// (OAuth REST via GCP_ACCESS_TOKEN / Google ADC / gcloud, or `bq` CLI) with manual fallback.
 type GCPClient struct {
-	Mode       string // "manual" or "bigquery"
-	BQTable    string
-	HTTPClient *http.Client
-	BQBaseURL  string // defaults to https://bigquery.googleapis.com
+	Mode           string // "manual" or "bigquery"
+	BQTable        string
+	HTTPClient     *http.Client
+	BQBaseURL      string // defaults to https://bigquery.googleapis.com
+	GoogleTokenURL string // defaults to https://oauth2.googleapis.com/token
 }
 
-// GCPSpendResult describes the outcome of polling GCP monthly billing spend.
+// GCPSpendResult describes the outcome of polling GCP monthly billing spend & credits.
 type GCPSpendResult struct {
-	Mode       string
-	Configured bool
-	MonthKey   string
-	SpendUSD   float64
-	Fallback   string // non-empty when bigquery mode fell back gracefully
+	Mode              string
+	Configured        bool
+	MonthKey          string
+	SpendUSD          float64 // effective credit drawdown USD (promotional credits if present, else gross cost)
+	GrossCostUSD      float64
+	CreditsAppliedUSD float64
+	Fallback          string // non-empty when bigquery mode fell back gracefully
 }
 
 // NewGCPClient creates a GCP billing reader.
@@ -42,14 +45,15 @@ func NewGCPClient(mode, bqTable string) *GCPClient {
 		m = "manual"
 	}
 	return &GCPClient{
-		Mode:       m,
-		BQTable:    strings.TrimSpace(bqTable),
-		HTTPClient: &http.Client{Timeout: 25 * time.Second},
-		BQBaseURL:  "https://bigquery.googleapis.com",
+		Mode:           m,
+		BQTable:        strings.TrimSpace(bqTable),
+		HTTPClient:     &http.Client{Timeout: 25 * time.Second},
+		BQBaseURL:      "https://bigquery.googleapis.com",
+		GoogleTokenURL: defaultGoogleTokenURL,
 	}
 }
 
-// FetchMonthlySpend returns cumulative net USD spend for the current invoice month.
+// FetchMonthlySpend returns cumulative USD credit drawdown for the current invoice month.
 // In manual mode (or if BigQuery is unconfigured), Configured is false and no error is returned.
 func (c *GCPClient) FetchMonthlySpend(ctx context.Context, now time.Time) (GCPSpendResult, error) {
 	nowUTC := now.UTC()
@@ -81,49 +85,66 @@ func (c *GCPClient) FetchMonthlySpend(ctx context.Context, now time.Time) (GCPSp
 		}, fmt.Errorf("invalid gcp_bq_table %q (expected project.dataset.table)", c.BQTable)
 	}
 
+	// Query both gross cost and promotional credit offsets (GCP stores credits as negative amounts).
 	query := fmt.Sprintf(
-		"SELECT COALESCE(ROUND(SUM(cost), 2), 0) AS spend_usd FROM `%s` WHERE invoice.month = '%s'",
+		"SELECT COALESCE(ROUND(SUM(cost), 2), 0) AS spend_usd, "+
+			"COALESCE(ROUND(SUM((SELECT COALESCE(SUM(c.amount), 0) FROM UNNEST(credits) c)), 2), 0) AS credits_usd "+
+			"FROM `%s` WHERE invoice.month = '%s'",
 		c.BQTable, invoiceMonth,
 	)
 
-	// Strategy 1: BigQuery REST API if GCP_ACCESS_TOKEN is set.
-	if token := strings.TrimSpace(os.Getenv("GCP_ACCESS_TOKEN")); token != "" {
+	// Strategy 1: BigQuery REST API via GCP_ACCESS_TOKEN, Google ADC JSON, or `gcloud`.
+	token, _, tokErr := ResolveGoogleAccessToken(ctx, c.HTTPClient, c.GoogleTokenURL, "GCP_ACCESS_TOKEN")
+	if tokErr != nil {
+		return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey}, tokErr
+	}
+	if token != "" {
 		project := strings.SplitN(c.BQTable, ".", 2)[0]
-		spend, err := c.queryBigQueryREST(ctx, project, token, query)
+		gross, creditsRaw, err := c.queryBigQueryREST(ctx, project, token, query)
 		if err != nil {
 			return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey}, err
 		}
-		return GCPSpendResult{
-			Mode:       "bigquery",
-			Configured: true,
-			MonthKey:   monthKey,
-			SpendUSD:   round2USD(spend),
-		}, nil
+		return buildGCPResult(monthKey, gross, creditsRaw), nil
 	}
 
 	// Strategy 2: `bq` CLI if installed on PATH.
 	if bqPath, err := exec.LookPath("bq"); err == nil {
-		spend, qErr := queryBigQueryCLI(ctx, bqPath, query)
+		gross, creditsRaw, qErr := queryBigQueryCLI(ctx, bqPath, query)
 		if qErr != nil {
 			return GCPSpendResult{Mode: "bigquery", Configured: true, MonthKey: monthKey}, qErr
 		}
-		return GCPSpendResult{
-			Mode:       "bigquery",
-			Configured: true,
-			MonthKey:   monthKey,
-			SpendUSD:   round2USD(spend),
-		}, nil
+		return buildGCPResult(monthKey, gross, creditsRaw), nil
 	}
 
 	return GCPSpendResult{
 		Mode:       "bigquery",
 		Configured: false,
 		MonthKey:   monthKey,
-		Fallback:   "neither GCP_ACCESS_TOKEN nor 'bq' CLI available; using manual ledger",
+		Fallback:   "no Google OAuth ADC/gcloud token or 'bq' CLI available; using manual ledger",
 	}, nil
 }
 
-func (c *GCPClient) queryBigQueryREST(ctx context.Context, project, token, query string) (float64, error) {
+func buildGCPResult(monthKey string, grossUSD, creditsRawUSD float64) GCPSpendResult {
+	creditsApplied := 0.0
+	if creditsRawUSD < 0 {
+		creditsApplied = round2USD(-creditsRawUSD)
+	}
+	effective := round2USD(grossUSD)
+	if creditsApplied > 0 {
+		// Promotional credits were applied against this month's charges — track exact credit drawdown.
+		effective = creditsApplied
+	}
+	return GCPSpendResult{
+		Mode:              "bigquery",
+		Configured:        true,
+		MonthKey:          monthKey,
+		SpendUSD:          effective,
+		GrossCostUSD:      round2USD(grossUSD),
+		CreditsAppliedUSD: creditsApplied,
+	}
+}
+
+func (c *GCPClient) queryBigQueryREST(ctx context.Context, project, token, query string) (grossUSD, creditsRawUSD float64, err error) {
 	httpClient := c.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 25 * time.Second}
@@ -138,28 +159,28 @@ func (c *GCPClient) queryBigQueryREST(ctx context.Context, project, token, query
 		"useLegacySql": false,
 	})
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	endpoint := fmt.Sprintf("%s/bigquery/v2/projects/%s/queries", baseURL, project)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 	if err != nil {
-		return 0, fmt.Errorf("build bigquery request: %w", err)
+		return 0, 0, fmt.Errorf("build bigquery request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("bigquery query failed: %w", err)
+		return 0, 0, fmt.Errorf("bigquery query failed: %w", err)
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return 0, fmt.Errorf("read bigquery response: %w", readErr)
+		return 0, 0, fmt.Errorf("read bigquery response: %w", readErr)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, fmt.Errorf("bigquery returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return 0, 0, fmt.Errorf("bigquery returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var parsed struct {
@@ -170,38 +191,59 @@ func (c *GCPClient) queryBigQueryREST(ctx context.Context, project, token, query
 		} `json:"rows"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return 0, fmt.Errorf("decode bigquery response: %w", err)
+		return 0, 0, fmt.Errorf("decode bigquery response: %w", err)
 	}
 	if len(parsed.Rows) == 0 || len(parsed.Rows[0].F) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
-	return parseFlexibleFloat(parsed.Rows[0].F[0].V)
+	gross, err := parseFlexibleFloat(parsed.Rows[0].F[0].V)
+	if err != nil {
+		return 0, 0, err
+	}
+	creditsRaw := 0.0
+	if len(parsed.Rows[0].F) >= 2 {
+		if v, cErr := parseFlexibleFloat(parsed.Rows[0].F[1].V); cErr == nil {
+			creditsRaw = v
+		}
+	}
+	return gross, creditsRaw, nil
 }
 
-func queryBigQueryCLI(ctx context.Context, bqPath, query string) (float64, error) {
+func queryBigQueryCLI(ctx context.Context, bqPath, query string) (grossUSD, creditsRawUSD float64, err error) {
 	cmd := exec.CommandContext(ctx, bqPath, "query", "--nouse_legacy_sql", "--format=json", "--quiet", query)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return 0, fmt.Errorf("bq query failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return 0, 0, fmt.Errorf("bq query failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	var rows []map[string]any
 	if err := json.Unmarshal(out, &rows); err != nil {
-		return 0, fmt.Errorf("decode bq CLI output: %w", err)
+		return 0, 0, fmt.Errorf("decode bq CLI output: %w", err)
 	}
 	if len(rows) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
-	raw, ok := rows[0]["spend_usd"]
-	if !ok || raw == nil {
+	gross, err := parseAnyFloat(rows[0]["spend_usd"])
+	if err != nil {
+		return 0, 0, err
+	}
+	creditsRaw, _ := parseAnyFloat(rows[0]["credits_usd"])
+	return gross, creditsRaw, nil
+}
+
+func parseAnyFloat(raw any) (float64, error) {
+	if raw == nil {
 		return 0, nil
 	}
 	switch v := raw.(type) {
 	case float64:
 		return v, nil
 	case string:
+		if strings.TrimSpace(v) == "" {
+			return 0, nil
+		}
 		return strconv.ParseFloat(strings.TrimSpace(v), 64)
 	default:
-		return 0, fmt.Errorf("unexpected spend_usd type %T", raw)
+		return 0, fmt.Errorf("unexpected numeric type %T", raw)
 	}
 }
 

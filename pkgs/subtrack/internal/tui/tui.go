@@ -174,7 +174,11 @@ func RenderTable(snap ledger.StateSnapshot, now time.Time, cursorIdx int, watchM
 				bucket.ExpiresAt.Format("Jan 02"),
 			))
 		}
-		fmt.Fprintf(&b, "[i] Colab FIFO Queue: %s\n", strings.Join(parts, " -> "))
+		line := fmt.Sprintf("[i] Colab FIFO Queue: %s", strings.Join(parts, " -> "))
+		if colab.ActiveVMs > 0 || colab.ActiveRatePerHr > 0 {
+			line += fmt.Sprintf(" (LIVE: %d VM · %.1f CCU/hr)", colab.ActiveVMs, colab.ActiveRatePerHr)
+		}
+		fmt.Fprintf(&b, "%s\n", line)
 	} else {
 		fmt.Fprintf(&b, "[i] Colab FIFO Queue: %s CCU (exp %s)\n",
 			formatCommaInt(colab.Remaining),

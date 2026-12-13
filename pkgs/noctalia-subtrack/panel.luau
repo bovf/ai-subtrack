@@ -417,12 +417,17 @@ local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any)
   local ccuTotal = math.max(1, safeNum(colab.total, 2000))
   local ccuBank = safeNum(colab.banked_extra, 0)
   local ccuDaily = math.floor(safeNum(colab.daily_target_ccu, 0))
+  local ccuActiveRate = safeNum(colab.active_rate_per_hr, 0)
+  local ccuActiveVms = math.floor(safeNum(colab.active_vms, 0))
   local ccuRatio = clamp(ccuRem / ccuTotal, 0, 1)
   local ccuExp = formatMonthYear(colab.next_expiry_at)
 
   local ccuSub = ccuBank > 0
     and string.format("(+%s banked) · %s exp", formatCommaInt(ccuBank), ccuExp)
     or string.format("%s expiration · %d CCU/day", ccuExp, ccuDaily)
+  if ccuActiveVms > 0 or ccuActiveRate > 0 then
+    ccuSub = ccuSub .. string.format(" · LIVE %d VM (%.1f/hr)", ccuActiveVms, ccuActiveRate)
+  end
 
   local cardChildren: { any } = {
     ui.label({

@@ -109,8 +109,9 @@ g4 = 6.5
 a100 = 14.0
 ```
 
-- **OpenAI API Costs polling:** Set `OPENAI_ADMIN_KEY` (recommended via environment or `EnvironmentFile` from `sops-nix`/`agenix`) to enable `GET /v1/organization/costs` polling. Without a key, `subtrack sync` runs cleanly in local/manual mode (`subtrack log-openai <usd>`).
-- **GCP Billing:** Defaults to `gcp_billing_mode = "manual"` (`subtrack log-gcp <usd>`). Set `gcp_billing_mode = "bigquery"` and `gcp_bq_table = "project.dataset.table"` to query BigQuery via `GCP_ACCESS_TOKEN` (REST) or the `bq` CLI, with automatic fallback to the local ledger if unavailable.
+- **OpenAI API Costs & Usage polling:** Set `OPENAI_ADMIN_KEY` (recommended via environment or `EnvironmentFile` from `sops-nix`/`agenix`) to enable `GET /v1/organization/costs` and `/v1/organization/usage/completions` polling. Without a key, `subtrack sync` runs cleanly in local/manual mode (`subtrack log-openai <usd>`).
+- **Google Colab CCU auto-sync (`colab_sync_mode = "auto"`):** Automatically polls live CCU balance, active VM count, and hourly burn rate via `google-colab-cli` (`colab usage`) if installed, or directly via `GET https://colab.research.google.com/tun/m/ccu-info` using `COLAB_ACCESS_TOKEN` / Google OAuth ADC (`~/.config/gcloud/application_default_credentials.json`). Falls back silently to local FIFO tracking when unauthenticated.
+- **GCP Billing (`gcp_billing_mode`):** Defaults to `"manual"` (`subtrack log-gcp <usd>`). Set `gcp_billing_mode = "bigquery"` and `gcp_bq_table = "project.dataset.table"` to query both gross cost and promotional credit drawdowns via `GCP_ACCESS_TOKEN`, pure-Go Google ADC refresh-token OAuth (`application_default_credentials.json`), `gcloud`, or the `bq` CLI, with automatic fallback to the local ledger if unavailable.
 
 ---
 

@@ -38,6 +38,7 @@ local gcpModeIndex = 0 -- 0 = manual, 1 = bigquery
 local gcpBqTable = ""
 local gcpCycleDay = "1"
 local gcpMonthlyGrant = "40"
+local colabSyncMode = "auto"
 local colabCycleDay = "1"
 local colabMonthlyGrant = "2000"
 local googleAiCycleDay = "1"
@@ -119,6 +120,7 @@ local function resetDefaults()
   gcpBqTable = ""
   gcpCycleDay = "1"
   gcpMonthlyGrant = "40"
+  colabSyncMode = "auto"
   colabCycleDay = "1"
   colabMonthlyGrant = "2000"
   googleAiCycleDay = "1"
@@ -180,6 +182,9 @@ local function loadConfigFromDisk()
               if n then gcpCycleDay = tostring(math.floor(n)) end
             elseif full == "gcp_monthly_grant_usd" or full == "gcp.monthly_grant_usd" then
               if tonumber(val) then gcpMonthlyGrant = val end
+            elseif full == "colab_sync_mode" or full == "colab.sync_mode" then
+              local m = string.lower(trim(unquoteTomlString(val) or "auto"))
+              colabSyncMode = (m == "manual") and "manual" or "auto"
             elseif full == "colab_cycle_start_day" or full == "colab.cycle_start_day" then
               local n = tonumber(val)
               if n then colabCycleDay = tostring(math.floor(n)) end
@@ -266,6 +271,7 @@ local function buildConfigToml(): (string?, string?)
   table.insert(lines, "gcp_cycle_start_day = " .. tostring(math.floor(gcpDayNum)))
   table.insert(lines, "gcp_monthly_grant_usd = " .. tostring(gcpGrant))
   table.insert(lines, "")
+  table.insert(lines, "colab_sync_mode = " .. quoteTomlString(colabSyncMode))
   table.insert(lines, "colab_cycle_start_day = " .. tostring(math.floor(colabDayNum)))
   table.insert(lines, "colab_monthly_grant_ccu = " .. tostring(colabGrant))
   table.insert(lines, "")

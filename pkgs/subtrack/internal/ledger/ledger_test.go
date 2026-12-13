@@ -330,3 +330,28 @@ func TestSetBalanceAndAddBucketAccumulatedRollover(t *testing.T) {
 		t.Fatalf("expected $145.00 total GCP after AddBucket, got $%.2f", snap.Pools.GCPCredits.Remaining)
 	}
 }
+
+func TestSyncColabLiveBalanceReconciliation(t *testing.T) {
+	dec13 := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	l := ledger.NewDefault(dec13, 1, 1, 1)
+
+	// 1. Live balance higher than fresh 2,000 CCU -> expands banked 90-day batches cleanly.
+	l.SyncColabLiveBalance(4840, 14.0, 1, dec13)
+	snap := l.Snapshot(dec13)
+	if snap.Pools.ColabCCU.Remaining != 2000 || snap.Pools.ColabCCU.BankedExtra != 2840 {
+		t.Fatalf("expected 2000 + 2840 banked after upward sync, got %d + %d",
+			snap.Pools.ColabCCU.Remaining, snap.Pools.ColabCCU.BankedExtra)
+	}
+	if snap.Pools.ColabCCU.ActiveRatePerHr != 14.0 || snap.Pools.ColabCCU.ActiveVMs != 1 {
+		t.Fatalf("expected live rate 14.0 and 1 active VM, got %.1f / %d",
+			snap.Pools.ColabCCU.ActiveRatePerHr, snap.Pools.ColabCCU.ActiveVMs)
+	}
+
+	// 2. Live balance drops by 100 CCU -> deducts FIFO from oldest banked batch first!
+	l.SyncColabLiveBalance(4740, 0.0, 0, dec13)
+	snap2 := l.Snapshot(dec13)
+	if snap2.Pools.ColabCCU.Remaining != 2000 || snap2.Pools.ColabCCU.BankedExtra != 2740 {
+		t.Fatalf("expected FIFO depletion from banked batch (2000 + 2740), got %d + %d",
+			snap2.Pools.ColabCCU.Remaining, snap2.Pools.ColabCCU.BankedExtra)
+	}
+}

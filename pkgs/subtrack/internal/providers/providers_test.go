@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -155,5 +156,82 @@ func TestGCPBigQueryRESTAndSyncOnce(t *testing.T) {
 	}
 	if loaded.Pools.OpenAIAPI.Remaining != 64.20 {
 		t.Fatalf("expected persisted state.json remaining=64.20, got %.2f", loaded.Pools.OpenAIAPI.Remaining)
+	}
+}
+
+func TestColabCCUInfoXSSIAndCLIParser(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/tun/m/ccu-info" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer ya29.colab-token" {
+			t.Errorf("unexpected auth header: %q", r.Header.Get("Authorization"))
+		}
+		// Real Colab endpoint prepends Google's XSSI protection prefix.
+		_, _ = w.Write([]byte(")]}'\n{\"currentBalance\": 4840.5, \"consumptionRateHourly\": 14.0, \"assignmentsCount\": 1}"))
+	}))
+	defer srv.Close()
+
+	t.Setenv("COLAB_ACCESS_TOKEN", "ya29.colab-token")
+	client := providers.NewColabClient("auto")
+	client.BaseURL = srv.URL
+
+	res, err := client.FetchLiveBalance(context.Background())
+	if err != nil {
+		t.Fatalf("FetchLiveBalance failed: %v", err)
+	}
+	if !res.Configured || res.CurrentBalance != 4840.5 || res.ConsumptionRateHourly != 14.0 || res.AssignmentsCount != 1 {
+		t.Fatalf("unexpected Colab result: %+v", res)
+	}
+
+	cliRes, err := providers.ParseColabCLIOutput("Current balance: 145.50 compute units, Usage rate: 4.80/hr, Active assignments: 2")
+	if err != nil {
+		t.Fatalf("ParseColabCLIOutput failed: %v", err)
+	}
+	if cliRes.CurrentBalance != 145.5 || cliRes.ConsumptionRateHourly != 4.8 || cliRes.AssignmentsCount != 2 {
+		t.Fatalf("unexpected parsed CLI result: %+v", cliRes)
+	}
+}
+
+func TestGoogleADCOAuthRefreshAndGCPPromotionalCredits(t *testing.T) {
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parse oauth form: %v", err)
+		}
+		if r.FormValue("grant_type") != "refresh_token" || r.FormValue("refresh_token") != "1//fake-refresh" {
+			t.Errorf("unexpected oauth form: %v", r.Form)
+		}
+		_, _ = w.Write([]byte(`{"access_token":"ya29.refreshed-adc-token","expires_in":3600}`))
+	}))
+	defer oauthSrv.Close()
+
+	bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ya29.refreshed-adc-token" {
+			t.Errorf("expected refreshed ADC token, got %q", r.Header.Get("Authorization"))
+		}
+		// Gross $15.00, promotional credits -$12.25 => credit drawdown = $12.25.
+		_, _ = w.Write([]byte(`{"rows":[{"f":[{"v":"15.00"},{"v":"-12.25"}]}]}`))
+	}))
+	defer bqSrv.Close()
+
+	adcFile := filepath.Join(t.TempDir(), "application_default_credentials.json")
+	adcJSON := `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"1//fake-refresh"}`
+	if err := os.WriteFile(adcFile, []byte(adcJSON), 0o600); err != nil {
+		t.Fatalf("write ADC file: %v", err)
+	}
+
+	t.Setenv("GCP_ACCESS_TOKEN", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcFile)
+
+	gcpClient := providers.NewGCPClient("bigquery", "demo-proj.billing.export_v1")
+	gcpClient.BQBaseURL = bqSrv.URL
+	gcpClient.GoogleTokenURL = oauthSrv.URL
+
+	res, err := gcpClient.FetchMonthlySpend(context.Background(), time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("FetchMonthlySpend with ADC failed: %v", err)
+	}
+	if !res.Configured || res.GrossCostUSD != 15.00 || res.CreditsAppliedUSD != 12.25 || res.SpendUSD != 12.25 {
+		t.Fatalf("unexpected GCP ADC/credits result: %+v", res)
 	}
 }

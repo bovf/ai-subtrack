@@ -16,6 +16,7 @@ type SyncSummary struct {
 	OpenAI      OpenAISpendResult
 	OpenAIUsage OpenAIUsageResult
 	GCP         GCPSpendResult
+	Colab       ColabBalanceResult
 	Initialized bool
 	Warnings    []string
 }
@@ -65,6 +66,16 @@ func SyncOnce(ctx context.Context, cfg config.Config, ledgerPath, statePath stri
 		l.SyncGCPMonthlySpend(gcpRes.MonthKey, gcpRes.SpendUSD, nowUTC)
 	} else if gcpRes.Fallback != "" {
 		summary.Warnings = append(summary.Warnings, "gcp: "+gcpRes.Fallback)
+	}
+
+	// 3. Poll Google Colab live CCU balance if `colab` CLI or Google OAuth credentials exist.
+	colabClient := NewColabClient(cfg.ColabSyncMode)
+	colabRes, colabErr := colabClient.FetchLiveBalance(ctx)
+	summary.Colab = colabRes
+	if colabErr != nil {
+		summary.Warnings = append(summary.Warnings, fmt.Sprintf("colab poll: %v", colabErr))
+	} else if colabRes.Configured {
+		l.SyncColabLiveBalance(colabRes.CurrentBalance, colabRes.ConsumptionRateHourly, colabRes.AssignmentsCount, nowUTC)
 	}
 
 	snap, err := state.SaveAll(ledgerPath, statePath, l, nowUTC)

@@ -79,6 +79,8 @@ type ColabLedger struct {
 	CycleStartDay   int       `json:"cycle_start_day"`
 	MonthlyGrantCCU float64   `json:"monthly_grant_ccu"`
 	LastGrantedAt   time.Time `json:"last_granted_at"`
+	ActiveRatePerHr float64   `json:"active_rate_per_hr,omitempty"`
+	ActiveVMs       int       `json:"active_vms,omitempty"`
 	Buckets         []Bucket  `json:"buckets"`
 }
 
@@ -168,18 +170,20 @@ type GCPPool struct {
 
 // ColabPool is the state.json representation of Google AI Ultra's 2,000 CCU/mo Colab pool.
 type ColabPool struct {
-	Label          string          `json:"label"`
-	Remaining      int             `json:"remaining"`
-	Total          int             `json:"total"`
-	BankedExtra    int             `json:"banked_extra"`
-	UsedPct        float64         `json:"used_pct"`
-	DailyTargetCCU int             `json:"daily_target_ccu"`
-	Unit           string          `json:"unit"`
-	NextExpiryAt   time.Time       `json:"next_expiry_at"`
-	Rollover       bool            `json:"rollover"`
-	Claimed        bool            `json:"claimed"`
-	Status         string          `json:"status"`
-	Buckets        []BucketSummary `json:"buckets,omitempty"`
+	Label           string          `json:"label"`
+	Remaining       int             `json:"remaining"`
+	Total           int             `json:"total"`
+	BankedExtra     int             `json:"banked_extra"`
+	UsedPct         float64         `json:"used_pct"`
+	DailyTargetCCU  int             `json:"daily_target_ccu"`
+	ActiveRatePerHr float64         `json:"active_rate_per_hr,omitempty"`
+	ActiveVMs       int             `json:"active_vms,omitempty"`
+	Unit            string          `json:"unit"`
+	NextExpiryAt    time.Time       `json:"next_expiry_at"`
+	Rollover        bool            `json:"rollover"`
+	Claimed         bool            `json:"claimed"`
+	Status          string          `json:"status"`
+	Buckets         []BucketSummary `json:"buckets,omitempty"`
 }
 
 // GoogleAICreditsPool is the state.json representation of Google AI Ultra's monthly AI Credits
@@ -451,6 +455,36 @@ func (l *Ledger) LogColabUsage(gpu string, hours float64, rates map[string]float
 	updated, dec, short := DepleteFIFO(l.Colab.Buckets, ccuNeeded, now.UTC())
 	l.Colab.Buckets = updated
 	return round2(dec), rate, round2(short), nil
+}
+
+// SyncColabLiveBalance reconciles Colab FIFO buckets with an authoritative live
+// CCU balance reported by /tun/m/ccu-info or `colab usage`:
+//   - If liveBalance < tracked total: depletes the difference FIFO from oldest 90-day batch.
+//   - If liveBalance > tracked total: seeds/expands FIFO batches so accumulated CCUs appear accurately.
+func (l *Ledger) SyncColabLiveBalance(liveBalance, hourlyRate float64, activeVMs int, now time.Time) {
+	nowUTC := now.UTC()
+	l.AdvanceCycles(nowUTC)
+
+	if liveBalance < 0 {
+		liveBalance = 0
+	}
+	l.Colab.ActiveRatePerHr = round2(math.Max(0, hourlyRate))
+	if activeVMs < 0 {
+		activeVMs = 0
+	}
+	l.Colab.ActiveVMs = activeVMs
+
+	tracked := 0.0
+	for _, b := range l.Colab.Buckets {
+		tracked += b.Remaining
+	}
+	diff := round2(tracked - liveBalance)
+	if diff > 0.01 {
+		updated, _, _ := DepleteFIFO(l.Colab.Buckets, diff, nowUTC)
+		l.Colab.Buckets = updated
+	} else if diff < -0.01 {
+		_ = l.SetBalance("colab_ccu", liveBalance, 0, nowUTC)
+	}
 }
 
 // LogGoogleAICredits deducts AI Credits from the monthly expiring pool first,
@@ -926,18 +960,20 @@ func (l *Ledger) Snapshot(now time.Time) StateSnapshot {
 	}
 
 	colabPool := ColabPool{
-		Label:          "Colab CCUs",
-		Remaining:      colabRemaining,
-		Total:          colabTotal,
-		BankedExtra:    bankedExtra,
-		UsedPct:        colabUsedPct,
-		DailyTargetCCU: dailyTargetCCU,
-		Unit:           "CCU",
-		NextExpiryAt:   colabNextExpiry,
-		Rollover:       true,
-		Claimed:        true,
-		Status:         colabStatus,
-		Buckets:        colabSummaries,
+		Label:           "Colab CCUs",
+		Remaining:       colabRemaining,
+		Total:           colabTotal,
+		BankedExtra:     bankedExtra,
+		UsedPct:         colabUsedPct,
+		DailyTargetCCU:  dailyTargetCCU,
+		ActiveRatePerHr: round2(l.Colab.ActiveRatePerHr),
+		ActiveVMs:       l.Colab.ActiveVMs,
+		Unit:            "CCU",
+		NextExpiryAt:    colabNextExpiry,
+		Rollover:        true,
+		Claimed:         true,
+		Status:          colabStatus,
+		Buckets:         colabSummaries,
 	}
 
 	// ── 4. Google AI Credits (Flow / Whisk / Veo — hard monthly reset + top-up) ──

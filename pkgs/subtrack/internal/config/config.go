@@ -16,6 +16,7 @@ const (
 	DefaultOpenAIMonthlyGrant   = 100.00
 	DefaultGCPBillingMode       = "manual"
 	DefaultGCPMonthlyGrant      = 40.00
+	DefaultColabSyncMode        = "auto"
 	DefaultColabMonthlyGrant    = 2000.0
 	DefaultGoogleAIMonthlyGrant = 25000.0
 	DefaultTerminalCmd          = "foot -e subtrack -w"
@@ -34,6 +35,7 @@ type Config struct {
 	GCPCycleStartDay   int
 	GCPMonthlyGrantUSD float64
 
+	ColabSyncMode        string
 	ColabCycleStartDay   int
 	ColabMonthlyGrantCCU float64
 	ColabGPURates        map[string]float64
@@ -63,6 +65,7 @@ func Default() Config {
 		GCPBillingMode:           DefaultGCPBillingMode,
 		GCPCycleStartDay:         1,
 		GCPMonthlyGrantUSD:       DefaultGCPMonthlyGrant,
+		ColabSyncMode:            DefaultColabSyncMode,
 		ColabCycleStartDay:       1,
 		ColabMonthlyGrantCCU:     DefaultColabMonthlyGrant,
 		ColabGPURates:            DefaultGPURates(),
@@ -165,6 +168,9 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("SUBTRACK_GCP_BQ_TABLE")); v != "" {
 		cfg.GCPBQTable = v
 	}
+	if v := strings.TrimSpace(os.Getenv("SUBTRACK_COLAB_SYNC_MODE")); v != "" {
+		cfg.ColabSyncMode = strings.ToLower(v)
+	}
 	if v := strings.TrimSpace(os.Getenv("SUBTRACK_TERMINAL_CMD")); v != "" {
 		cfg.TerminalCmd = v
 	}
@@ -206,6 +212,15 @@ func (c *Config) Validate() error {
 	}
 	c.GCPBillingMode = mode
 
+	colabMode := strings.ToLower(strings.TrimSpace(c.ColabSyncMode))
+	if colabMode == "" {
+		colabMode = DefaultColabSyncMode
+	}
+	if colabMode != "auto" && colabMode != "manual" {
+		return fmt.Errorf("colab_sync_mode must be \"auto\" or \"manual\" (got %q)", c.ColabSyncMode)
+	}
+	c.ColabSyncMode = colabMode
+
 	if strings.TrimSpace(c.OpenAIBaseURL) == "" {
 		c.OpenAIBaseURL = DefaultOpenAIBaseURL
 	}
@@ -238,7 +253,8 @@ gcp_bq_table = ""
 gcp_cycle_start_day = 1
 gcp_monthly_grant_usd = 40
 
-# Google Colab CCUs (90-day FIFO rollover)
+# Google Colab CCUs (90-day FIFO rollover; "auto" polls colab CLI or /tun/m/ccu-info if authenticated)
+colab_sync_mode = "auto"
 colab_cycle_start_day = 1
 colab_monthly_grant_ccu = 2000
 
@@ -353,6 +369,12 @@ func ParseTOML(content string, cfg *Config) error {
 				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
 			}
 			cfg.GCPMonthlyGrantUSD = f
+		case "colab_sync_mode", "colab.sync_mode":
+			s, err := parseTOMLString(rawVal)
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.ColabSyncMode = strings.ToLower(strings.TrimSpace(s))
 		case "colab_cycle_start_day", "colab.cycle_start_day":
 			n, err := strconv.Atoi(rawVal)
 			if err != nil {
