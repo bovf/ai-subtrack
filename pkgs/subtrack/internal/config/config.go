@@ -25,6 +25,32 @@ const (
 	DefaultTerminalCmd          = "foot -e subtrack -w"
 )
 
+// BarConfig controls which indicators appear in the Noctalia Shell status bar pill.
+type BarConfig struct {
+	ShowCodex       bool
+	ShowGemini      bool
+	ShowRingPercent bool
+	ShowOpenAIAPI   bool
+	ShowGCP         bool
+	ShowColab       bool
+	ShowAICredits   bool
+	ShowClaimAlerts bool
+}
+
+// DefaultBarConfig returns the clean default status bar layout: circular Codex & Gemini limit rings.
+func DefaultBarConfig() BarConfig {
+	return BarConfig{
+		ShowCodex:       true,
+		ShowGemini:      true,
+		ShowRingPercent: false,
+		ShowOpenAIAPI:   false,
+		ShowGCP:         false,
+		ShowColab:       false,
+		ShowAICredits:   false,
+		ShowClaimAlerts: true,
+	}
+}
+
 // Config holds runtime configuration loaded from ~/.config/subtrack/config.toml
 // with environment variable overrides.
 type Config struct {
@@ -52,6 +78,7 @@ type Config struct {
 	AgyBin                   string
 
 	TerminalCmd string
+	Bar         BarConfig
 }
 
 // DefaultGPURates returns the default Colab GPU burn rates in CCU/hour.
@@ -83,6 +110,7 @@ func Default() Config {
 		GoogleAIMonthlyGrantCred: DefaultGoogleAIMonthlyGrant,
 		GoogleAIPlanSyncMode:     DefaultGoogleAIPlanSyncMode,
 		TerminalCmd:              DefaultTerminalCmd,
+		Bar:                      DefaultBarConfig(),
 	}
 }
 
@@ -316,6 +344,17 @@ google_ai_plan_sync_mode = "auto"
 # Command used by Noctalia Shell to launch the watch TUI
 terminal_cmd = "foot -e subtrack -w"
 
+# Noctalia status bar display (customizable in AI SubTrack Settings)
+[bar]
+show_codex = true
+show_gemini = true
+show_ring_percent = false
+show_openai_api = false
+show_gcp = false
+show_colab = false
+show_ai_credits = false
+show_claim_alerts = true
+
 # Configurable Google Colab GPU burn rates (CCU / hour)
 [colab_gpu_rates]
 t4 = 1.9
@@ -480,6 +519,54 @@ func ParseTOML(content string, cfg *Config) error {
 				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
 			}
 			cfg.TerminalCmd = strings.TrimSpace(s)
+		case "bar.show_codex":
+			b, err := strconv.ParseBool(strings.ToLower(rawVal))
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.Bar.ShowCodex = b
+		case "bar.show_gemini":
+			b, err := strconv.ParseBool(strings.ToLower(rawVal))
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.Bar.ShowGemini = b
+		case "bar.show_ring_percent":
+			b, err := strconv.ParseBool(strings.ToLower(rawVal))
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.Bar.ShowRingPercent = b
+		case "bar.show_openai_api":
+			b, err := strconv.ParseBool(strings.ToLower(rawVal))
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.Bar.ShowOpenAIAPI = b
+		case "bar.show_gcp":
+			b, err := strconv.ParseBool(strings.ToLower(rawVal))
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.Bar.ShowGCP = b
+		case "bar.show_colab":
+			b, err := strconv.ParseBool(strings.ToLower(rawVal))
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.Bar.ShowColab = b
+		case "bar.show_ai_credits":
+			b, err := strconv.ParseBool(strings.ToLower(rawVal))
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.Bar.ShowAICredits = b
+		case "bar.show_claim_alerts":
+			b, err := strconv.ParseBool(strings.ToLower(rawVal))
+			if err != nil {
+				return fmt.Errorf("line %d: %s: %w", lineNum, fullKey, err)
+			}
+			cfg.Bar.ShowClaimAlerts = b
 		}
 	}
 

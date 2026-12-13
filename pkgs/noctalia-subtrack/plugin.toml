@@ -20,13 +20,6 @@ entry = "widget.luau"
   description_key = "settings.icon_only.description"
   default = false
 
-  [[widget.setting]]
-  key = "show_usage_limits"
-  type = "bool"
-  label_key = "settings.show_usage_limits.label"
-  description_key = "settings.show_usage_limits.description"
-  default = true
-
 [[panel]]
 id = "panel"
 entry = "panel.luau"

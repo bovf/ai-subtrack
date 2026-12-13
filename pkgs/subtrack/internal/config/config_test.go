@@ -20,6 +20,12 @@ gcp_billing_mode = "bigquery"
 gcp_bq_table = "my-proj.billing.gcp_billing_export_v1_ABC"
 terminal_cmd = "kitty -e subtrack -w"
 
+[bar]
+show_codex = true
+show_gemini = false
+show_ring_percent = true
+show_colab = true
+
 [colab_gpu_rates]
 t4 = 2.0
 a100 = 15.5
@@ -57,6 +63,9 @@ h100 = 24.0
 	// Defaults not overridden remain intact.
 	if cfg.ColabGPURates["l4"] != 4.8 || cfg.ColabGPURates["g4"] != 6.5 {
 		t.Fatalf("expected default l4/g4 rates preserved, got %+v", cfg.ColabGPURates)
+	}
+	if !cfg.Bar.ShowCodex || cfg.Bar.ShowGemini || !cfg.Bar.ShowRingPercent || !cfg.Bar.ShowColab || cfg.Bar.ShowGCP {
+		t.Fatalf("unexpected bar config: %+v", cfg.Bar)
 	}
 }
 

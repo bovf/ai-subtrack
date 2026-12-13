@@ -1,6 +1,4 @@
 {
   "settings.icon_only.label": "Icon only in bar",
-  "settings.icon_only.description": "Show only the minimalist AI SubTrack icon in the status bar (full breakdown stays in tooltip and popout panel).",
-  "settings.show_usage_limits.label": "Show plan usage limits in bar",
-  "settings.show_usage_limits.description": "Include OpenAI Codex and Google AI Ultra remaining quota percentages in the status bar pill."
+  "settings.icon_only.description": "Show only the minimalist AI SubTrack icon in the status bar (override [bar] items in SubTrack Settings)."
 }

@@ -59,6 +59,14 @@ local googleAiMonthlyCredits = "25000"
 local googleAiPlanSyncMode = "auto"
 local agyBin = ""
 local terminalCmd = "foot -e subtrack -w"
+local barShowCodex = true
+local barShowGemini = true
+local barShowRingPct = false
+local barShowOpenAiApi = false
+local barShowGcp = false
+local barShowColab = false
+local barShowAiCredits = false
+local barShowClaimAlerts = true
 local gpuRates: { [string]: string } = {
   t4 = "1.9",
   l4 = "4.8",
@@ -159,6 +167,14 @@ local function resetDefaults()
   googleAiPlanSyncMode = "auto"
   agyBin = ""
   terminalCmd = "foot -e subtrack -w"
+  barShowCodex = true
+  barShowGemini = true
+  barShowRingPct = false
+  barShowOpenAiApi = false
+  barShowGcp = false
+  barShowColab = false
+  barShowAiCredits = false
+  barShowClaimAlerts = true
   gpuRates = {
     t4 = "1.9",
     l4 = "4.8",
@@ -292,6 +308,21 @@ local function loadConfigFromDisk()
           if section == "colab_gpu_rates" or section == "gpu_rates" then
             if tonumber(val) then
               gpuRates[key] = val
+            end
+          elseif section == "bar" then
+            local b = string.lower(trim(val))
+            local isTrue = (b == "true" or b == "1")
+            local isValid = (isTrue or b == "false" or b == "0")
+            if isValid then
+              if key == "show_codex" then barShowCodex = isTrue
+              elseif key == "show_gemini" then barShowGemini = isTrue
+              elseif key == "show_ring_percent" then barShowRingPct = isTrue
+              elseif key == "show_openai_api" then barShowOpenAiApi = isTrue
+              elseif key == "show_gcp" then barShowGcp = isTrue
+              elseif key == "show_colab" then barShowColab = isTrue
+              elseif key == "show_ai_credits" then barShowAiCredits = isTrue
+              elseif key == "show_claim_alerts" then barShowClaimAlerts = isTrue
+              end
             end
           else
             local full = section ~= "" and (section .. "." .. key) or key
@@ -431,6 +462,17 @@ local function buildConfigToml(): (string?, string?)
   table.insert(lines, "# Command used by Noctalia Shell to launch the watch TUI")
   table.insert(lines, "terminal_cmd = " .. quoteTomlString(term))
   table.insert(lines, "")
+  table.insert(lines, "# Noctalia status bar display")
+  table.insert(lines, "[bar]")
+  table.insert(lines, "show_codex = " .. (barShowCodex and "true" or "false"))
+  table.insert(lines, "show_gemini = " .. (barShowGemini and "true" or "false"))
+  table.insert(lines, "show_ring_percent = " .. (barShowRingPct and "true" or "false"))
+  table.insert(lines, "show_openai_api = " .. (barShowOpenAiApi and "true" or "false"))
+  table.insert(lines, "show_gcp = " .. (barShowGcp and "true" or "false"))
+  table.insert(lines, "show_colab = " .. (barShowColab and "true" or "false"))
+  table.insert(lines, "show_ai_credits = " .. (barShowAiCredits and "true" or "false"))
+  table.insert(lines, "show_claim_alerts = " .. (barShowClaimAlerts and "true" or "false"))
+  table.insert(lines, "")
   table.insert(lines, "# Configurable Google Colab GPU burn rates (CCU / hour)")
   table.insert(lines, "[colab_gpu_rates]")
 
@@ -463,6 +505,20 @@ local function openExternalUrl(url: string)
   end
   local quoted = "'" .. string.gsub(url, "'", "'\\''") .. "'"
   noctalia.runAsync("xdg-open " .. quoted)
+end
+
+local function renderToggleRow(keyName: string, title: string, subtitle: string, checked: boolean, handler: string)
+  return ui.row({ justify = "space_between", align = "center", gap = 8 }, {
+    ui.column({ gap = 1, flexGrow = 1 }, {
+      ui.label({ text = title, fontSize = 11, fontWeight = "medium", color = TEXT_PRIMARY }),
+      ui.label({ text = subtitle, fontSize = 10, color = TEXT_MUTED }),
+    }),
+    ui.toggle({
+      key = keyName .. "-" .. tostring(formRev),
+      checked = checked,
+      onChange = handler,
+    }),
+  })
 end
 
 local function renderOAuthRow(title: string, subtitleDisconnected: string, auth: any, loginHandler: string, logoutHandler: string?)
@@ -624,7 +680,32 @@ local function render()
   local apiKeyPlaceholder = envKeyPresent and "Overridden by OPENAI_ADMIN_KEY env var" or "sk-admin-..."
 
   local scrollChildren: { any } = {
-    -- Card 0: 1-Click Account Logins (Codex, Google AI Plan, Colab, GCP)
+    -- Card 0: Status Bar Display Configuration
+    ui.column({
+      fill = CARD_BG,
+      border = BORDER,
+      borderWidth = 1,
+      radius = 8,
+      padding = 12,
+      gap = 8,
+      align = "stretch",
+    }, {
+      ui.row({ justify = "space_between", align = "center" }, {
+        ui.label({ text = "Status Bar Display", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
+        ui.label({ text = "circular rings & chips", fontSize = 10, color = TEXT_MUTED }),
+      }),
+      renderToggleRow("bar-codex", "Codex limit ring", "OpenAI logo inside circular quota gauge", barShowCodex, "onBarCodexChanged"),
+      renderToggleRow("bar-gemini", "Gemini limit ring", "Gemini logo inside circular quota gauge", barShowGemini, "onBarGeminiChanged"),
+      renderToggleRow("bar-pct", "Show % next to rings", "Display percentage text beside circular gauges", barShowRingPct, "onBarRingPctChanged"),
+      ui.separator({ color = BORDER, thickness = 1 }),
+      renderToggleRow("bar-oai", "OpenAI API credits ($)", "Show monthly $ remaining & reset countdown", barShowOpenAiApi, "onBarOpenAiApiChanged"),
+      renderToggleRow("bar-gcp", "GCP credits ($)", "Show Google Cloud Ultra credit balance", barShowGcp, "onBarGcpChanged"),
+      renderToggleRow("bar-colab", "Colab CCUs", "Show live Google Colab compute units", barShowColab, "onBarColabChanged"),
+      renderToggleRow("bar-ai", "AI Credits (Flow/Veo)", "Show monthly Flow / Veo credits", barShowAiCredits, "onBarAiCreditsChanged"),
+      renderToggleRow("bar-alerts", "Claim alert banner", "Highlight pending manual grant claims in bar", barShowClaimAlerts, "onBarClaimAlertsChanged"),
+    }),
+
+    -- Card 1: 1-Click Account Logins (Codex, Google AI Plan, Colab, GCP)
     ui.column({
       fill = CARD_BG,
       border = BORDER,
@@ -940,6 +1021,52 @@ function onLogoutGcpClicked()
   end, 15000)
 end
 
+-- ── Bar Display Toggle Handlers ─────────────────────────────────────────────
+
+local function asBool(v: any): boolean
+  return v == true or v == "true" or v == "1"
+end
+
+function onBarCodexChanged(val)
+  barShowCodex = asBool(val)
+  render()
+end
+
+function onBarGeminiChanged(val)
+  barShowGemini = asBool(val)
+  render()
+end
+
+function onBarRingPctChanged(val)
+  barShowRingPct = asBool(val)
+  render()
+end
+
+function onBarOpenAiApiChanged(val)
+  barShowOpenAiApi = asBool(val)
+  render()
+end
+
+function onBarGcpChanged(val)
+  barShowGcp = asBool(val)
+  render()
+end
+
+function onBarColabChanged(val)
+  barShowColab = asBool(val)
+  render()
+end
+
+function onBarAiCreditsChanged(val)
+  barShowAiCredits = asBool(val)
+  render()
+end
+
+function onBarClaimAlertsChanged(val)
+  barShowClaimAlerts = asBool(val)
+  render()
+end
+
 -- ── Input & Button Handlers (named globals for plugin_api = 3) ──────────────
 
 function onCycleDayChanged(val)
@@ -1043,6 +1170,8 @@ function onSaveClicked()
   saving = true
   statusError = nil
   statusInfo = "Saved config.toml — running subtrack sync..."
+  -- Refresh bar widget immediately so [bar] toggle changes apply in <50ms.
+  bumpSharedRevision()
   render()
 
   noctalia.runAsync('chmod 600 "$HOME/.config/subtrack/config.toml" && subtrack sync', function(res)
