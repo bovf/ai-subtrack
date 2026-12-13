@@ -26,6 +26,6 @@ open_near_click = true
 id = "settings"
 entry = "settings.luau"
 width = 420
-height = 510
+height = 550
 placement = "floating"
 position = "center"

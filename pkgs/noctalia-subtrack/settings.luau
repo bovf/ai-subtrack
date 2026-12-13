@@ -7,6 +7,11 @@
 local CONFIG_DIR = "~/.config/subtrack"
 local CONFIG_PATH = "~/.config/subtrack/config.toml"
 
+local OPENAI_ADMIN_KEYS_URL = "https://platform.openai.com/settings/organization/admin-keys"
+local OPENAI_BILLING_URL = "https://platform.openai.com/settings/organization/billing/overview"
+local GCP_BILLING_URL = "https://console.cloud.google.com/billing"
+local GCP_BQ_EXPORT_URL = "https://console.cloud.google.com/billing/export"
+
 -- Noctalia flat dark-surface palette
 local CARD_BG = "#1E1E24"
 local BORDER = "#2E2E34"
@@ -265,11 +270,29 @@ local function fieldLabel(text: string, hint: string?)
   return ui.label({ text = text, fontSize = 11, fontWeight = "medium", color = TEXT_PRIMARY })
 end
 
+local function openExternalUrl(url: string)
+  if not string.match(url, "^https?://[%w%-%._~:/%?#%[%]@!$&'%(%)%*%+,;=%%]+$") then
+    return
+  end
+  local quoted = "'" .. string.gsub(url, "'", "'\\''") .. "'"
+  noctalia.runAsync("xdg-open " .. quoted)
+end
+
 local function render()
   local isBigQuery = (gcpModeIndex == 1)
 
   local gcpCardChildren: { any } = {
-    ui.label({ text = "Google Cloud Billing", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
+    ui.row({ justify = "space_between", align = "center" }, {
+      ui.label({ text = "Google Cloud Billing", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
+      ui.button({
+        text = isBigQuery and "↗ BQ Export" or "↗ GCP Billing",
+        fontSize = 10,
+        height = 22,
+        variant = "ghost",
+        tooltip = isBigQuery and "Open Google Cloud BigQuery Billing Export" or "Open Google Cloud Billing Console",
+        onClick = "onOpenGcpBilling",
+      }),
+    }),
     fieldLabel("Billing Mode", nil),
     ui.select({
       key = "gcp-mode-" .. tostring(formRev),
@@ -296,24 +319,7 @@ local function render()
   local apiKeyHint = envKeyPresent and "OPENAI_ADMIN_KEY env set" or "saved chmod 600"
   local apiKeyPlaceholder = envKeyPresent and "Overridden by OPENAI_ADMIN_KEY env var" or "sk-admin-..."
 
-  local children: { any } = {
-    -- Header
-    ui.row({ justify = "space_between", align = "center" }, {
-      ui.column({ gap = 2 }, {
-        ui.label({ text = "AI SUBTRACK SETTINGS", fontSize = 12, fontWeight = "bold", color = TEXT_PRIMARY }),
-        ui.label({ text = CONFIG_PATH, fontSize = 10, color = TEXT_MUTED }),
-      }),
-      ui.button({
-        glyph = "x",
-        glyphSize = 13,
-        width = 26,
-        height = 26,
-        variant = "ghost",
-        tooltip = "Close settings",
-        onClick = "onCancelClicked",
-      }),
-    }),
-
+  local scrollChildren: { any } = {
     -- Card 1: OpenAI Pro
     ui.column({
       fill = CARD_BG,
@@ -328,7 +334,14 @@ local function render()
         ui.label({ text = "OpenAI Pro ($100/mo)", fontSize = 12, fontWeight = "semibold", color = TEXT_PRIMARY }),
         envKeyPresent
           and ui.label({ text = "● Env Key Active", fontSize = 10, fontWeight = "medium", color = EMERALD })
-          or ui.label({ text = "GET /v1/organization/costs", fontSize = 10, color = TEXT_MUTED }),
+          or ui.button({
+            text = "↗ Billing Cycle",
+            fontSize = 10,
+            height = 22,
+            variant = "ghost",
+            tooltip = "Open OpenAI Billing Overview to check renewal day",
+            onClick = "onOpenOpenAIBilling",
+          }),
       }),
       fieldLabel("Billing Cycle Start Day", "1 – 28"),
       ui.input({
@@ -340,7 +353,17 @@ local function render()
         onChange = "onCycleDayChanged",
         onSubmit = "onSaveClicked",
       }),
-      fieldLabel("OpenAI Admin API Key", apiKeyHint),
+      ui.row({ justify = "space_between", align = "center" }, {
+        ui.label({ text = "OpenAI Admin API Key", fontSize = 11, fontWeight = "medium", color = TEXT_PRIMARY }),
+        ui.button({
+          text = "↗ Get Admin Key",
+          fontSize = 10,
+          height = 22,
+          variant = "outline",
+          tooltip = "Open platform.openai.com Admin Keys page (requires Org Owner sk-admin-...)",
+          onClick = "onOpenOpenAIAdminKeys",
+        }),
+      }),
       ui.row({ gap = 6, align = "center" }, {
         ui.input({
           key = "oai-key-" .. tostring(formRev) .. "-" .. tostring(keyFieldRev),
@@ -360,6 +383,11 @@ local function render()
           variant = "outline",
           onClick = "onToggleShowKey",
         }),
+      }),
+      ui.label({
+        text = "Needs Org Owner Admin Key (sk-admin-…) · " .. apiKeyHint,
+        fontSize = 10,
+        color = TEXT_MUTED,
       }),
     }),
 
@@ -398,8 +426,34 @@ local function render()
     }),
   }
 
+  local rootChildren: { any } = {
+    -- Pinned Header (never clipped by scroll)
+    ui.row({ justify = "space_between", align = "center" }, {
+      ui.column({ gap = 2 }, {
+        ui.label({ text = "AI SUBTRACK SETTINGS", fontSize = 12, fontWeight = "bold", color = TEXT_PRIMARY }),
+        ui.label({ text = CONFIG_PATH, fontSize = 10, color = TEXT_MUTED }),
+      }),
+      ui.button({
+        glyph = "x",
+        glyphSize = 13,
+        width = 26,
+        height = 26,
+        variant = "ghost",
+        tooltip = "Close settings",
+        onClick = "onCancelClicked",
+      }),
+    }),
+
+    -- Scrollable middle cards
+    ui.scroll({
+      flexGrow = 1,
+      gap = 10,
+      align = "stretch",
+    }, scrollChildren),
+  }
+
   if statusError then
-    table.insert(children, ui.label({
+    table.insert(rootChildren, ui.label({
       text = statusError,
       fontSize = 11,
       fontWeight = "medium",
@@ -407,7 +461,7 @@ local function render()
       maxLines = 2,
     }))
   elseif statusInfo then
-    table.insert(children, ui.label({
+    table.insert(rootChildren, ui.label({
       text = statusInfo,
       fontSize = 11,
       color = AMBER,
@@ -415,7 +469,8 @@ local function render()
     }))
   end
 
-  table.insert(children, ui.row({ gap = 8, justify = "end", align = "center" }, {
+  -- Pinned Footer
+  table.insert(rootChildren, ui.row({ gap = 8, justify = "end", align = "center" }, {
     ui.button({
       text = "Cancel",
       fontSize = 12,
@@ -434,11 +489,11 @@ local function render()
     }),
   }))
 
-  panel.render(ui.scroll({
+  panel.render(ui.column({
     flexGrow = 1,
     gap = 10,
     align = "stretch",
-  }, children))
+  }, rootChildren))
 end
 
 -- ── Input & Button Handlers (named globals for plugin_api = 3) ──────────────
@@ -473,6 +528,22 @@ end
 function onTerminalCmdChanged(val)
   terminalCmd = val or ""
   statusError = nil
+end
+
+function onOpenOpenAIAdminKeys()
+  openExternalUrl(OPENAI_ADMIN_KEYS_URL)
+end
+
+function onOpenOpenAIBilling()
+  openExternalUrl(OPENAI_BILLING_URL)
+end
+
+function onOpenGcpBilling()
+  if gcpModeIndex == 1 then
+    openExternalUrl(GCP_BQ_EXPORT_URL)
+  else
+    openExternalUrl(GCP_BILLING_URL)
+  end
 end
 
 function onCancelClicked()
