@@ -810,20 +810,20 @@ local function render()
         "onLogoutGcpClicked"
       ),
       ui.separator({ color = BORDER, thickness = 1 }),
-      ui.row({ justify = "space_between", align = "center", gap = 8 }, {
-        ui.column({ gap = 2, flexGrow = 1 }, {
-          ui.row({ gap = 6, align = "center" }, {
-            ui.box({ width = 7, height = 7, radius = 4, fill = trim(bridgeAddr) ~= "" and EMERALD or TEXT_MUTED }),
-            ui.label({ text = "Browser Bridge (Flow & OAI)", fontSize = 11, fontWeight = "semibold", color = TEXT_PRIMARY }),
+      ui.column({ gap = 6, align = "stretch" }, {
+        ui.row({ justify = "space_between", align = "center", gap = 8 }, {
+          ui.column({ gap = 2, flexGrow = 1 }, {
+            ui.row({ gap = 6, align = "center" }, {
+              ui.box({ width = 7, height = 7, radius = 4, fill = trim(bridgeAddr) ~= "" and EMERALD or TEXT_MUTED }),
+              ui.label({ text = "Browser Bridge (Flow & OAI)", fontSize = 11, fontWeight = "semibold", color = TEXT_PRIMARY }),
+            }),
+            ui.label({
+              text = "Works in any $BROWSER (Userscript or unpacked extension)",
+              fontSize = 10,
+              color = TEXT_MUTED,
+              maxLines = 2,
+            }),
           }),
-          ui.label({
-            text = "Works in any $BROWSER (Userscript or unpacked extension)",
-            fontSize = 10,
-            color = TEXT_MUTED,
-            maxLines = 2,
-          }),
-        }),
-        ui.row({ gap = 5, align = "center" }, {
           ui.button({
             text = "Install",
             glyph = "external-link",
@@ -835,10 +835,15 @@ local function render()
             tooltip = "Open 1-click userscript install URL in $BROWSER (Violentmonkey/Tampermonkey)",
             onClick = "onInstallBridgeUserscript",
           }),
+        }),
+        ui.row({ gap = 6, align = "center" }, {
           ui.button({
             text = "Sync OAI",
+            glyph = "refresh",
+            glyphSize = 11,
             fontSize = 10,
             height = 28,
+            flexGrow = 1,
             variant = "outline",
             contentAlign = "center",
             tooltip = "Open OpenAI Credit Grants in $BROWSER and capture live balance + expiry",
@@ -846,9 +851,12 @@ local function render()
           }),
           ui.button({
             text = "Sync Flow",
+            glyph = "refresh",
+            glyphSize = 11,
             fontSize = 10,
             height = 28,
-            variant = "primary",
+            flexGrow = 1,
+            variant = "outline",
             contentAlign = "center",
             tooltip = "Open Google Flow in $BROWSER and capture live AI Credits",
             onClick = "onSyncFlowFromSettings",
