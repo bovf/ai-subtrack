@@ -129,7 +129,34 @@ func TestBridgeLoopbackGuardAndEndToEndPush(t *testing.T) {
 		t.Fatalf("expected state.json Google AI Credits remaining=9947, got %d", snap.Pools.GoogleAICredits.Remaining)
 	}
 
-	// 3. Userscript install endpoint serves valid JavaScript.
+	// 3. Allowed platform.openai.com origin pushing credit_grants updates remaining, prepaid, reset_at, and claimed.
+	oaiBody, _ := json.Marshal(map[string]any{
+		"raw_grants": `{"total_available":51.48,"grants":{"data":[{"grant_amount":47.0,"used_amount":0,"effective_at":1795564800,"expires_at":1798156800},{"grant_amount":5.0,"used_amount":0.52,"effective_at":1790812800,"expires_at":1822348800}]}}`,
+		"source":     "platform.openai.com",
+	})
+	oaiReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/bridge/openai-grants", bytes.NewReader(oaiBody))
+	oaiReq.Header.Set("Content-Type", "application/json")
+	oaiReq.Header.Set("Origin", "https://platform.openai.com")
+	oaiResp, err := http.DefaultClient.Do(oaiReq)
+	if err != nil {
+		t.Fatalf("post openai-grants: %v", err)
+	}
+	_ = oaiResp.Body.Close()
+	if oaiResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for openai-grants, got %d", oaiResp.StatusCode)
+	}
+	snap, err = state.LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState after openai-grants failed: %v", err)
+	}
+	if snap.Pools.OpenAIAPI.Remaining != 47.00 || snap.Pools.OpenAIAPI.PrepaidBalanceUSD != 4.48 || !snap.Pools.OpenAIAPI.Claimed {
+		t.Fatalf("unexpected OpenAI pool after bridge push: %+v", snap.Pools.OpenAIAPI)
+	}
+	if snap.Pools.OpenAIAPI.ResetAt.Unix() != 1798156800 {
+		t.Fatalf("expected OpenAI ResetAt=1798156800, got %d", snap.Pools.OpenAIAPI.ResetAt.Unix())
+	}
+
+	// 4. Userscript install endpoint serves valid JavaScript.
 	usResp, err := http.Get(baseURL + "/v1/bridge/install/subtrack-bridge.user.js")
 	if err != nil {
 		t.Fatalf("get userscript: %v", err)

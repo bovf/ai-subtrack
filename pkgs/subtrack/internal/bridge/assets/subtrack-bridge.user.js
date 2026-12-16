@@ -91,6 +91,13 @@
     }
   }
 
+  function toUrlStr(input, fallback) {
+    if (typeof input === "string") return input;
+    if (input && typeof input.href === "string") return input.href;
+    if (input && typeof input.url === "string") return input.url;
+    return typeof fallback === "string" ? fallback : "";
+  }
+
   function inspectResponse(urlStr, text) {
     if (!text || typeof urlStr !== "string") return;
 
@@ -109,7 +116,7 @@
 
     if (
       location.hostname === "platform.openai.com" &&
-      urlStr.indexOf("/dashboard/billing/credit_grants") !== -1
+      urlStr.indexOf("credit_grants") !== -1
     ) {
       postToBridge(
         "openai-grants",
@@ -123,10 +130,11 @@
   if (typeof pageWin.fetch === "function") {
     const origFetch = pageWin.fetch;
     pageWin.fetch = function (input, init) {
-      const urlStr = typeof input === "string" ? input : input && input.url ? input.url : "";
+      const reqUrl = toUrlStr(input, "");
       const p = origFetch.apply(this, arguments);
       p.then((resp) => {
         try {
+          const urlStr = reqUrl || toUrlStr(resp, "");
           if (
             resp &&
             resp.ok &&
@@ -149,7 +157,7 @@
     const origOpen = pageWin.XMLHttpRequest.prototype.open;
     const origSend = pageWin.XMLHttpRequest.prototype.send;
     pageWin.XMLHttpRequest.prototype.open = function (method, url) {
-      this.__subtrackUrl = typeof url === "string" ? url : String(url || "");
+      this.__subtrackUrl = toUrlStr(url, String(url || ""));
       return origOpen.apply(this, arguments);
     };
     pageWin.XMLHttpRequest.prototype.send = function () {
@@ -161,7 +169,7 @@
             this.status < 300 &&
             (u.indexOf("batchexecute") !== -1 || u.indexOf("credit_grants") !== -1)
           ) {
-            if (typeof this.responseText === "string") {
+            if ((this.responseType === "" || this.responseType === "text") && typeof this.responseText === "string") {
               inspectResponse(u, this.responseText);
             }
           }

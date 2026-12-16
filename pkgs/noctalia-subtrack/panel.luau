@@ -412,7 +412,7 @@ local function renderOpenAICard(oai: any, codex: any)
   local badgeBorder = warnBadge and AMBER or BORDER
 
   local leftText = prepaid > 0
-    and string.format("$%.2f left (+$%.2f)", remaining, prepaid)
+    and string.format("$%.2f ($%.2f + $%.2f)", remaining + prepaid, remaining, prepaid)
     or string.format("$%.2f left", remaining)
 
   local titleText = total < 100
@@ -536,6 +536,14 @@ local function renderOpenAICard(oai: any, codex: any)
         maxLines = 1,
       }))
     end
+  elseif codex and safeStr(codex.error, "") ~= "" then
+    table.insert(cardChildren, ui.separator({ color = BORDER, thickness = 1 }))
+    table.insert(cardChildren, ui.label({
+      text = "Codex Limits · " .. safeStr(codex.error, ""),
+      fontSize = 10,
+      color = AMBER,
+      maxLines = 2,
+    }))
   end
 
   return ui.column({
@@ -773,6 +781,14 @@ local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any, planLim
         }))
       end
     end
+  elseif planLimits and safeStr(planLimits.error, "") ~= "" then
+    table.insert(cardChildren, ui.separator({ color = BORDER, thickness = 1 }))
+    table.insert(cardChildren, ui.label({
+      text = "AI Plan Limits · " .. safeStr(planLimits.error, ""),
+      fontSize = 10,
+      color = AMBER,
+      maxLines = 2,
+    }))
   end
 
   return ui.column({
@@ -1048,7 +1064,8 @@ function onSyncFlowClicked()
     if res and res.exitCode == 0 then
       noctalia.notify("AI SubTrack", "Synced Flow AI Credits via browser bridge.")
     else
-      noctalia.notifyError("AI SubTrack", "Flow sync timed out — install the browser bridge in Settings.")
+      local detail = safeStr(res and (res.stderr ~= "" and res.stderr or res.stdout), "")
+      noctalia.notifyError("AI SubTrack", detail ~= "" and detail or "Flow sync timed out — install the browser bridge in Settings.")
     end
     render()
   end, 40000)

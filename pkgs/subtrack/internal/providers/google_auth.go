@@ -370,6 +370,12 @@ func InspectAuthStatus(stateDir string) AuthStatusFile {
 			case "codex_cli":
 				cur.Detail = "via ~/.codex/auth.json"
 			case "pi_agent":
+				if !cred.ExpiresAt.IsZero() && now.After(cred.ExpiresAt) {
+					cur.State = "error"
+					cur.Detail = "via pi auth"
+					cur.Error = "pi auth token expired — click Re-login for auto-refreshing OAuth"
+					return
+				}
 				cur.Detail = "via pi auth"
 			case "env":
 				cur.Detail = "CODEX_ACCESS_TOKEN"

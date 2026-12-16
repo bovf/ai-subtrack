@@ -6,6 +6,13 @@
   if (window.__aiSubtrackInjected) return;
   window.__aiSubtrackInjected = true;
 
+  function toUrlStr(input, fallback) {
+    if (typeof input === "string") return input;
+    if (input && typeof input.href === "string") return input.href;
+    if (input && typeof input.url === "string") return input.url;
+    return typeof fallback === "string" ? fallback : "";
+  }
+
   function emit(endpoint, payload) {
     try {
       window.postMessage(
@@ -32,10 +39,7 @@
       return;
     }
 
-    if (
-      host === "platform.openai.com" &&
-      urlStr.indexOf("/dashboard/billing/credit_grants") !== -1
-    ) {
+    if (host === "platform.openai.com" && urlStr.indexOf("credit_grants") !== -1) {
       emit("openai-grants", { raw_grants: text, source: host });
     }
   }
@@ -43,10 +47,11 @@
   if (typeof window.fetch === "function") {
     const origFetch = window.fetch;
     window.fetch = function (input) {
-      const urlStr = typeof input === "string" ? input : input && input.url ? input.url : "";
+      const reqUrl = toUrlStr(input, "");
       const p = origFetch.apply(this, arguments);
       p.then((resp) => {
         try {
+          const urlStr = reqUrl || toUrlStr(resp, "");
           if (
             resp &&
             resp.ok &&
@@ -68,7 +73,7 @@
     const origOpen = window.XMLHttpRequest.prototype.open;
     const origSend = window.XMLHttpRequest.prototype.send;
     window.XMLHttpRequest.prototype.open = function (method, url) {
-      this.__subtrackUrl = typeof url === "string" ? url : String(url || "");
+      this.__subtrackUrl = toUrlStr(url, String(url || ""));
       return origOpen.apply(this, arguments);
     };
     window.XMLHttpRequest.prototype.send = function () {
@@ -80,7 +85,7 @@
             this.status < 300 &&
             (u.indexOf("batchexecute") !== -1 || u.indexOf("credit_grants") !== -1)
           ) {
-            if (typeof this.responseText === "string") {
+            if ((this.responseType === "" || this.responseType === "text") && typeof this.responseText === "string") {
               inspect(u, this.responseText);
             }
           }

@@ -402,6 +402,14 @@ func (s *Server) handleOpenAIGrants(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if parsed.ExpiringRemaining > 0 && !l.OpenAI.Claimed {
+		_ = l.SetClaim("openai_api", true, now)
+	}
+	if !parsed.ResetAt.IsZero() && parsed.ResetAt.After(now) {
+		l.OpenAI.LiveResetAt = parsed.ResetAt
+		l.OpenAI.CurrentCycleResetAt = parsed.ResetAt
+		l.OpenAI.CurrentCycleStart = parsed.ResetAt.AddDate(0, -1, 0)
+	}
 	snap, saveErr := state.SaveAll(s.opts.LedgerPath, s.opts.StatePath, l, now)
 	s.opts.Lock.Unlock()
 	if saveErr != nil {

@@ -836,6 +836,15 @@ local function render()
             onClick = "onInstallBridgeUserscript",
           }),
           ui.button({
+            text = "Sync OAI",
+            fontSize = 10,
+            height = 28,
+            variant = "outline",
+            contentAlign = "center",
+            tooltip = "Open OpenAI Credit Grants in $BROWSER and capture live balance + expiry",
+            onClick = "onSyncOpenAIFromSettings",
+          }),
+          ui.button({
             text = "Sync Flow",
             fontSize = 10,
             height = 28,
@@ -1317,10 +1326,28 @@ function onSyncFlowFromSettings()
       bumpSharedRevision()
     else
       statusInfo = nil
-      statusError = "Flow sync timed out — install the Userscript or unpacked extension first."
+      local errDetail = trim(res and (res.stderr ~= "" and res.stderr or res.stdout) or "")
+      statusError = errDetail ~= "" and errDetail or "Flow sync timed out — install the Userscript or unpacked extension first."
     end
     render()
   end, 40000)
+end
+
+function onSyncOpenAIFromSettings()
+  statusError = nil
+  statusInfo = "Opening OpenAI Credit Grants in $BROWSER — waiting for bridge sync..."
+  render()
+  noctalia.runAsync("subtrack sync-flow --openai --timeout 45", function(res)
+    if res and res.exitCode == 0 then
+      statusInfo = "Synced OpenAI credit grants via browser bridge."
+      bumpSharedRevision()
+    else
+      statusInfo = nil
+      local errDetail = trim(res and (res.stderr ~= "" and res.stderr or res.stdout) or "")
+      statusError = errDetail ~= "" and errDetail or "OpenAI bridge sync timed out — sign into platform.openai.com with the bridge extension enabled."
+    end
+    render()
+  end, 50000)
 end
 
 function onOpenOpenAIAdminKeys()

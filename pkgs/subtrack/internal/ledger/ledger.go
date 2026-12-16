@@ -20,7 +20,8 @@ const (
 	GCPRolloverMonths    = 12
 	ColabRolloverDays    = 90
 
-	OpenAIBillingURL   = "https://platform.openai.com/settings/organization/billing/overview"
+	OpenAIBillingURL      = "https://platform.openai.com/settings/organization/billing/overview"
+	OpenAICreditGrantsURL = "https://platform.openai.com/settings/organization/billing/credit-grants"
 	GCPBillingURL      = "https://console.cloud.google.com/billing"
 	ColabBillingURL    = "https://colab.research.google.com/"
 	GoogleAICreditsURL = "https://one.google.com/ai"
@@ -57,6 +58,7 @@ type OpenAILedger struct {
 	CycleStartDay         int              `json:"cycle_start_day"`
 	CurrentCycleStart     time.Time        `json:"current_cycle_start"`
 	CurrentCycleResetAt   time.Time        `json:"current_cycle_reset_at"`
+	LiveResetAt           time.Time        `json:"live_reset_at,omitempty"`
 	MonthlyGrantUSD       float64          `json:"monthly_grant_usd"`
 	CurrentCycleGrantUSD  float64          `json:"current_cycle_grant_usd,omitempty"`
 	PrepaidBalanceUSD     float64          `json:"prepaid_balance_usd,omitempty"`
@@ -353,19 +355,35 @@ func (l *Ledger) AdvanceCycles(now time.Time) {
 	if l.OpenAI.MonthlyGrantUSD <= 0 {
 		l.OpenAI.MonthlyGrantUSD = OpenAIMonthlyGrantUSD
 	}
-	oaiStart, oaiReset := CycleBounds(nowUTC, l.OpenAI.CycleStartDay)
-	if l.OpenAI.CurrentCycleResetAt.IsZero() || !nowUTC.Before(l.OpenAI.CurrentCycleResetAt) || !oaiStart.Equal(l.OpenAI.CurrentCycleStart) {
-		if !l.OpenAI.CurrentCycleResetAt.IsZero() && !nowUTC.Before(l.OpenAI.CurrentCycleResetAt) {
-			// Commit any cycle spend that spilled into prepaid credits before resetting.
+	if !l.OpenAI.LiveResetAt.IsZero() {
+		if nowUTC.Before(l.OpenAI.LiveResetAt) {
+			l.OpenAI.CurrentCycleResetAt = l.OpenAI.LiveResetAt
+			l.OpenAI.CurrentCycleStart = l.OpenAI.LiveResetAt.AddDate(0, -1, 0)
+		} else {
 			if overflow := l.OpenAI.SpentUSD - l.effectiveOpenAIGrant(); overflow > 0 {
 				l.OpenAI.PrepaidBalanceUSD = round2(math.Max(0, l.OpenAI.PrepaidBalanceUSD-overflow))
 			}
+			l.OpenAI.LiveResetAt = time.Time{}
 			l.OpenAI.SpentUSD = 0
 			l.OpenAI.CurrentCycleGrantUSD = 0
 			l.OpenAI.CycleUsage = OpenAIUsageStats{}
 		}
-		l.OpenAI.CurrentCycleStart = oaiStart
-		l.OpenAI.CurrentCycleResetAt = oaiReset
+	}
+	if l.OpenAI.LiveResetAt.IsZero() {
+		oaiStart, oaiReset := CycleBounds(nowUTC, l.OpenAI.CycleStartDay)
+		if l.OpenAI.CurrentCycleResetAt.IsZero() || !nowUTC.Before(l.OpenAI.CurrentCycleResetAt) || !oaiStart.Equal(l.OpenAI.CurrentCycleStart) {
+			if !l.OpenAI.CurrentCycleResetAt.IsZero() && !nowUTC.Before(l.OpenAI.CurrentCycleResetAt) {
+				// Commit any cycle spend that spilled into prepaid credits before resetting.
+				if overflow := l.OpenAI.SpentUSD - l.effectiveOpenAIGrant(); overflow > 0 {
+					l.OpenAI.PrepaidBalanceUSD = round2(math.Max(0, l.OpenAI.PrepaidBalanceUSD-overflow))
+				}
+				l.OpenAI.SpentUSD = 0
+				l.OpenAI.CurrentCycleGrantUSD = 0
+				l.OpenAI.CycleUsage = OpenAIUsageStats{}
+			}
+			l.OpenAI.CurrentCycleStart = oaiStart
+			l.OpenAI.CurrentCycleResetAt = oaiReset
+		}
 	}
 
 	// 2. GCP: 12-month expiration FIFO rollover.

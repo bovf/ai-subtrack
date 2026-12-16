@@ -229,7 +229,7 @@ func runSyncFlow(cfg config.Config, configPath, ledgerPath, statePath string, ar
 	targetBase := cfg.FlowURL
 	wantKind := "google_ai_credits"
 	if syncOpenAI {
-		targetBase = ledger.OpenAIBillingURL
+		targetBase = ledger.OpenAICreditGrantsURL
 		wantKind = "openai_api"
 	}
 	targetURL, err := bridge.AppendSyncQuery(targetBase)
