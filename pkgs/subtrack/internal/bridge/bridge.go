@@ -561,8 +561,8 @@ func ParseOpenAICreditGrants(raw []byte, now time.Time) (OpenAIGrantsPayload, er
 			Data []struct {
 				GrantAmount float64 `json:"grant_amount"`
 				UsedAmount  float64 `json:"used_amount"`
-				EffectiveAt int64   `json:"effective_at"`
-				ExpiresAt   int64   `json:"expires_at"`
+				EffectiveAt float64 `json:"effective_at"`
+				ExpiresAt   float64 `json:"expires_at"`
 			} `json:"data"`
 		} `json:"grants"`
 	}
@@ -576,25 +576,27 @@ func ParseOpenAICreditGrants(raw []byte, now time.Time) (OpenAIGrantsPayload, er
 
 	if payload.Grants != nil && len(payload.Grants.Data) > 0 {
 		for _, g := range payload.Grants.Data {
-			if g.ExpiresAt > 0 && g.ExpiresAt <= nowUnix {
+			effUnix := int64(g.EffectiveAt)
+			expUnix := int64(g.ExpiresAt)
+			if expUnix > 0 && expUnix <= nowUnix {
 				continue
 			}
 			rem := math.Max(0, g.GrantAmount-g.UsedAmount)
 			if rem <= 0.0001 {
 				continue
 			}
-			// Subscription monthly grants typically have ~30-35 day validity; prepaid top-ups expire in 12 months.
+			// Subscription monthly grants typically have ~14-35 day validity; prepaid top-ups expire in 12 months.
 			lifespanDays := 365.0
-			if g.EffectiveAt > 0 && g.ExpiresAt > g.EffectiveAt {
-				lifespanDays = float64(g.ExpiresAt-g.EffectiveAt) / 86400.0
-			} else if g.ExpiresAt > 0 {
-				lifespanDays = float64(g.ExpiresAt-nowUnix) / 86400.0
+			if effUnix > 0 && expUnix > effUnix {
+				lifespanDays = float64(expUnix-effUnix) / 86400.0
+			} else if expUnix > 0 {
+				lifespanDays = float64(expUnix-nowUnix) / 86400.0
 			}
 
 			if lifespanDays <= 45 {
 				expiring += rem
-				if g.ExpiresAt > 0 {
-					t := time.Unix(g.ExpiresAt, 0).UTC()
+				if expUnix > 0 {
+					t := time.Unix(expUnix, 0).UTC()
 					if soonestReset.IsZero() || t.Before(soonestReset) {
 						soonestReset = t
 					}

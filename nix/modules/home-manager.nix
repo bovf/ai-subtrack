@@ -110,6 +110,7 @@ in
     # symlinks resolve outside the extension directory (e.g. into /nix/store).
     xdg.dataFile."subtrack/bridge" = lib.mkIf cfg.browserBridge.enable {
       source = "${cfg.browserBridge.package}/share/subtrack-bridge";
+      force = true;
     };
 
     systemd.user.services.subtrackd = lib.mkIf (!cfg.useTimer) {

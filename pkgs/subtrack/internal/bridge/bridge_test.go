@@ -39,8 +39,8 @@ func TestParseOpenAICreditGrants(t *testing.T) {
 				{
 					"grant_amount": 47.00,
 					"used_amount": 0.00,
-					"effective_at": 1796947200,
-					"expires_at": 1798156800
+					"effective_at": 1797019528.544168,
+					"expires_at": 1798156800.0
 				},
 				{
 					"grant_amount": 5.00,
