@@ -156,6 +156,32 @@ func TestBridgeLoopbackGuardAndEndToEndPush(t *testing.T) {
 		t.Fatalf("expected OpenAI ResetAt=1798156800, got %d", snap.Pools.OpenAIAPI.ResetAt.Unix())
 	}
 
+	// 3b. Overlapping Pro $200 upgrade push ($47 exp Dec 25 + $200 exp Jan 19 + $4.48 prepaid)
+	// must NOT clip to default $100 MonthlyGrantUSD.
+	upgradeGrants := `{"total_available":251.48,"grants":{"data":[{"grant_amount":47.0,"used_amount":0.0,"effective_at":1797019528.544168,"expires_at":1798156800.0},{"grant_amount":200.0,"used_amount":0.0,"effective_at":1797685000.125,"expires_at":1800363400.0},{"grant_amount":5.0,"used_amount":0.52,"effective_at":1791331200,"expires_at":1825027200}]}}`
+	upBody, _ := json.Marshal(map[string]any{"raw_grants": upgradeGrants, "source": "platform.openai.com"})
+	upReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/bridge/openai-grants", bytes.NewReader(upBody))
+	upReq.Header.Set("Content-Type", "application/json")
+	upReq.Header.Set("Origin", "https://platform.openai.com")
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatalf("post upgrade openai-grants: %v", err)
+	}
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for upgrade openai-grants push, got %d", upResp.StatusCode)
+	}
+	snap, err = state.LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState after upgrade openai-grants failed: %v", err)
+	}
+	if snap.Pools.OpenAIAPI.Remaining != 247.00 || snap.Pools.OpenAIAPI.Total != 247.00 || snap.Pools.OpenAIAPI.PrepaidBalanceUSD != 4.48 {
+		t.Fatalf("expected $247/$247 + $4.48 prepaid after upgrade bridge push, got %+v", snap.Pools.OpenAIAPI)
+	}
+	if snap.Pools.OpenAIAPI.ResetAt.Unix() != 1798156800 {
+		t.Fatalf("expected soonest OpenAI ResetAt=1798156800, got %d", snap.Pools.OpenAIAPI.ResetAt.Unix())
+	}
+
 	// 4. Userscript install endpoint serves valid JavaScript.
 	usResp, err := http.Get(baseURL + "/v1/bridge/install/subtrack-bridge.user.js")
 	if err != nil {

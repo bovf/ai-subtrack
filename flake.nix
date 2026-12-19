@@ -203,6 +203,105 @@
             luau-compile --binary ${./pkgs/noctalia-subtrack/settings.luau} > /dev/null
             touch "$out"
           '';
+
+          declarative-config-check =
+            let
+              common = import ./nix/modules/common.nix {
+                inherit pkgs;
+                lib = pkgs.lib;
+              };
+              evalConfigured = pkgs.lib.evalModules {
+                modules = [
+                  {
+                    options.services.subtrack =
+                      common.mkTrackerOptions
+                      // {
+                        browserBridge = common.mkBrowserBridgeConfigOptions;
+                      };
+                  }
+                  {
+                    services.subtrack = {
+                      openai = {
+                        monthlyGrantUSD = 200;
+                        cycleStartDay = 19;
+                        codexSyncMode = "auto";
+                      };
+                      gcp = {
+                        billingMode = "bigquery";
+                        bqTable = "";
+                        cycleStartDay = 1;
+                        monthlyGrantUSD = 40;
+                      };
+                      colab = {
+                        syncMode = "auto";
+                        cycleStartDay = 1;
+                        monthlyGrantCCU = 2000;
+                        gpuRates = {
+                          t4 = 1.9;
+                          l4 = 4.8;
+                          g4 = 6.5;
+                          a100 = 14.0;
+                        };
+                      };
+                      googleAI = {
+                        monthlyCredits = 25000;
+                        cycleStartDay = 11;
+                        planSyncMode = "auto";
+                      };
+                      browserBridge = {
+                        addr = "127.0.0.1:47821";
+                        flowUrl = "https://labs.google/fx/tools/flow";
+                        browserCmd = "brave";
+                      };
+                      bar = {
+                        showCodex = true;
+                        showGemini = true;
+                        showRingPercent = false;
+                        showOpenAIAPI = false;
+                        showGCP = false;
+                        showColab = false;
+                        showAICredits = false;
+                        showClaimAlerts = true;
+                      };
+                      terminalCmd = "foot -e subtrack -w";
+                    };
+                  }
+                ];
+              };
+              evalDefault = pkgs.lib.evalModules {
+                modules = [
+                  {
+                    options.services.subtrack =
+                      common.mkTrackerOptions
+                      // {
+                        browserBridge = common.mkBrowserBridgeConfigOptions;
+                      };
+                  }
+                ];
+              };
+              mergedConfigured = common.mkMergedSettings evalConfigured.config.services.subtrack;
+              mergedDefault = common.mkMergedSettings evalDefault.config.services.subtrack;
+              generatedToml = common.tomlFormat.generate "subtrack-declarative-check.toml" mergedConfigured;
+            in
+            assert mergedDefault == { };
+            pkgs.runCommand "subtrack-declarative-config-check" {
+              nativeBuildInputs = [
+                packages.subtrack
+                pkgs.jq
+              ];
+            } ''
+              tmpdir="$(mktemp -d)"
+              subtrack --config ${generatedToml} --state-dir "$tmpdir" --json > "$tmpdir/out.json"
+              jq -e '
+                .pools.openai_api.total == 200 and
+                .pools.gcp_credits.total == 40 and
+                .pools.colab_ccu.total == 2000 and
+                .pools.google_ai_credits.total == 25000
+              ' "$tmpdir/out.json" > /dev/null
+              grep -q '^show_codex = true$' ${generatedToml}
+              grep -q '^show_ring_percent = false$' ${generatedToml}
+              touch "$out"
+            '';
         }
       );
 

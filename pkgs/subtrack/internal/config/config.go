@@ -25,6 +25,7 @@ const (
 	DefaultBridgeAddr           = "127.0.0.1:47821"
 	DefaultFlowURL              = "https://labs.google/fx/tools/flow"
 	DefaultTerminalCmd          = "foot -e subtrack -w"
+	SystemConfigPath            = "/etc/subtrack/config.toml"
 )
 
 // BarConfig controls which indicators appear in the Noctalia Shell status bar pill.
@@ -176,6 +177,7 @@ func DefaultLedgerPath() (string, error) {
 func Load(path string) (Config, error) {
 	cfg := Default()
 
+	explicitPath := path != "" || strings.TrimSpace(os.Getenv("SUBTRACK_CONFIG")) != ""
 	if path == "" {
 		var err error
 		path, err = DefaultConfigPath()
@@ -185,6 +187,13 @@ func Load(path string) (Config, error) {
 	}
 
 	data, err := os.ReadFile(path)
+	if err != nil && errors.Is(err, os.ErrNotExist) && !explicitPath {
+		if sysData, sysErr := os.ReadFile(SystemConfigPath); sysErr == nil {
+			data = sysData
+			err = nil
+			path = SystemConfigPath
+		}
+	}
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return cfg, fmt.Errorf("read config %s: %w", path, err)

@@ -6,6 +6,7 @@
 
 local STATE_PATH = "~/.local/state/subtrack/state.json"
 local CONFIG_PATH = "~/.config/subtrack/config.toml"
+local SYSTEM_CONFIG_PATH = "/etc/subtrack/config.toml"
 local LOG_PANEL_ID = "local/noctalia-subtrack:log"
 local SETTINGS_PANEL_ID = "local/noctalia-subtrack:settings"
 local POLL_MS = 10000
@@ -236,6 +237,9 @@ end
 
 local function readTerminalCmd(): string?
   local content = noctalia.readFile(CONFIG_PATH)
+  if type(content) ~= "string" or content == "" then
+    content = noctalia.readFile(SYSTEM_CONFIG_PATH)
+  end
   if type(content) ~= "string" then
     return nil
   end
@@ -415,9 +419,10 @@ local function renderOpenAICard(oai: any, codex: any)
     and string.format("$%.2f ($%.2f + $%.2f)", remaining + prepaid, remaining, prepaid)
     or string.format("$%.2f left", remaining)
 
-  local titleText = total < 100
-    and string.format("OpenAI Pro ($%.0f grant)", total)
-    or string.format("OpenAI Pro ($%.0f/mo)", total)
+  local isStandardTier = (math.abs(total - 100) < 0.01 or math.abs(total - 200) < 0.01 or math.abs(total - 500) < 0.01)
+  local titleText = isStandardTier
+    and string.format("OpenAI Pro ($%.0f/mo)", total)
+    or string.format("OpenAI Pro ($%.0f grant)", total)
 
   local cardChildren: { any } = {
     ui.row({ justify = "space_between", align = "center", gap = 6 }, {

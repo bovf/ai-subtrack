@@ -9,96 +9,91 @@
 let
   cfg = config.services.subtrack;
   pkgSet = self.packages.${pkgs.stdenv.hostPlatform.system};
-  tomlFormat = pkgs.formats.toml { };
+  common = import ./common.nix { inherit lib pkgs; };
+  mergedSettings = common.mkMergedSettings cfg;
+  configFile =
+    if mergedSettings != { } then
+      common.tomlFormat.generate "subtrack-config.toml" mergedSettings
+    else
+      null;
 in
 {
-  options.services.subtrack = {
-    enable = lib.mkEnableOption "AI SubTrack CLI, systemd user daemon, and Noctalia Shell plugin";
-
-    package = lib.mkOption {
-      type = lib.types.package;
-      default = pkgSet.subtrack;
-      description = "The subtrack CLI/TUI package.";
-    };
-
-    daemonPackage = lib.mkOption {
-      type = lib.types.package;
-      default = pkgSet.subtrackd;
-      description = "The subtrackd daemon package.";
-    };
-
-    noctaliaPlugin = {
-      enable = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Install noctalia-subtrack into ~/.local/share/noctalia/plugins/noctalia-subtrack.";
-      };
+  options.services.subtrack =
+    {
+      enable = lib.mkEnableOption "AI SubTrack CLI, systemd user daemon, and Noctalia Shell plugin";
 
       package = lib.mkOption {
         type = lib.types.package;
-        default = pkgSet.noctalia-subtrack;
-        description = "The noctalia-subtrack plugin package.";
-      };
-    };
-
-    browserBridge = {
-      enable = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Install the Chromium/Firefox extension and userscript into ~/.local/share/subtrack/bridge.";
+        default = pkgSet.subtrack;
+        description = "The subtrack CLI/TUI package.";
       };
 
-      package = lib.mkOption {
+      daemonPackage = lib.mkOption {
         type = lib.types.package;
-        default = pkgSet.subtrack-bridge;
-        description = "The subtrack-bridge extension and userscript package.";
+        default = pkgSet.subtrackd;
+        description = "The subtrackd daemon package.";
       };
-    };
 
-    interval = lib.mkOption {
-      type = lib.types.str;
-      default = "15m";
-      description = "Polling interval for subtrackd (or systemd timer OnUnitActiveSec).";
-    };
+      noctaliaPlugin = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Install noctalia-subtrack into ~/.local/share/noctalia/plugins/noctalia-subtrack.";
+        };
 
-    useTimer = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Use a systemd user timer + oneshot sync instead of a persistent subtrackd daemon.";
-    };
-
-    environmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
-      default = null;
-      description = "Optional EnvironmentFile supplying OPENAI_ADMIN_KEY outside the Nix store.";
-    };
-
-    settings = lib.mkOption {
-      type = tomlFormat.type;
-      default = { };
-      example = {
-        openai_cycle_start_day = 19;
-        gcp_billing_mode = "manual";
-        terminal_cmd = "foot -e subtrack -w";
-        colab_gpu_rates = {
-          t4 = 1.9;
-          l4 = 4.8;
-          g4 = 6.5;
-          a100 = 14.0;
+        package = lib.mkOption {
+          type = lib.types.package;
+          default = pkgSet.noctalia-subtrack;
+          description = "The noctalia-subtrack plugin package.";
         };
       };
-      description = "Configuration written to ~/.config/subtrack/config.toml (omit secrets; use environmentFile).";
-    };
-  };
+
+      browserBridge = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Install the Chromium/Firefox extension and userscript into ~/.local/share/subtrack/bridge.";
+        };
+
+        package = lib.mkOption {
+          type = lib.types.package;
+          default = pkgSet.subtrack-bridge;
+          description = "The subtrack-bridge extension and userscript package.";
+        };
+      }
+      // common.mkBrowserBridgeConfigOptions;
+
+      interval = lib.mkOption {
+        type = lib.types.str;
+        default = "15m";
+        description = "Polling interval for subtrackd (or systemd timer OnUnitActiveSec).";
+      };
+
+      useTimer = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Use a systemd user timer + oneshot sync instead of a persistent subtrackd daemon.";
+      };
+
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
+        default = null;
+        description = "Optional EnvironmentFile (e.g. sops-nix or agenix path) supplying OPENAI_ADMIN_KEY outside the Nix store.";
+      };
+    }
+    // common.mkTrackerOptions;
 
   config = lib.mkIf cfg.enable {
+    warnings = common.mkSecretWarnings mergedSettings;
+
     home.packages = [
       cfg.package
       cfg.daemonPackage
     ];
 
-    xdg.configFile."subtrack/config.toml" = lib.mkIf (cfg.settings != { }) {
-      source = tomlFormat.generate "subtrack-config.toml" cfg.settings;
+    xdg.configFile."subtrack/config.toml" = lib.mkIf (configFile != null) {
+      source = configFile;
+      force = true;
     };
 
     xdg.dataFile."noctalia/plugins/noctalia-subtrack" = lib.mkIf cfg.noctaliaPlugin.enable {
@@ -118,6 +113,9 @@ in
         Description = "AI SubTrack Credit Ledger Poller Daemon";
         After = [ "network-online.target" ];
         Wants = [ "network-online.target" ];
+      }
+      // lib.optionalAttrs (configFile != null) {
+        X-Restart-Triggers = [ "${configFile}" ];
       };
       Service = {
         Type = "simple";

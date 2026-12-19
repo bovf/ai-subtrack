@@ -775,26 +775,23 @@ func (l *Ledger) SetBalance(pool string, remaining float64, extra float64, now t
 
 	switch strings.ToLower(strings.TrimSpace(pool)) {
 	case "openai_api":
-		if remaining > l.OpenAI.MonthlyGrantUSD {
-			// Overflow above the monthly grant is treated as prepaid balance unless extra was specified.
+		if remaining == 0 {
+			// Explicitly depleted expiring grant: exhaust current cycle grant while preserving prepaid balance.
 			l.OpenAI.CurrentCycleGrantUSD = 0
-			l.OpenAI.SpentUSD = 0
-			if extra > 0 {
-				l.OpenAI.PrepaidBalanceUSD = round2(extra)
-			} else {
-				l.OpenAI.PrepaidBalanceUSD = round2(remaining - l.OpenAI.MonthlyGrantUSD)
-			}
-		} else {
-			// Anchor this cycle's effective grant to (remaining + live API spend) so subsequent
-			// /v1/organization/costs syncs preserve pro-rated grants and accurately deduct new spend.
-			effective := round2(remaining + l.OpenAI.SpentUSD)
-			if math.Abs(effective-l.OpenAI.MonthlyGrantUSD) < 0.005 {
-				l.OpenAI.CurrentCycleGrantUSD = 0
-			} else {
-				l.OpenAI.CurrentCycleGrantUSD = effective
-			}
+			l.OpenAI.SpentUSD = round2(l.effectiveOpenAIGrant())
 			l.OpenAI.PrepaidBalanceUSD = round2(extra)
+			return nil
 		}
+		// Anchor this cycle's effective grant to (remaining + live API spend) so subsequent
+		// /v1/organization/costs syncs preserve pro-rated grants, tier upgrades (e.g. $100 -> $200),
+		// and overlapping expiring grants without clipping them to MonthlyGrantUSD.
+		effective := round2(remaining + l.OpenAI.SpentUSD)
+		if math.Abs(effective-l.OpenAI.MonthlyGrantUSD) < 0.005 {
+			l.OpenAI.CurrentCycleGrantUSD = 0
+		} else {
+			l.OpenAI.CurrentCycleGrantUSD = effective
+		}
+		l.OpenAI.PrepaidBalanceUSD = round2(extra)
 		return nil
 
 	case "gcp_credits":

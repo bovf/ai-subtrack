@@ -6,6 +6,7 @@
 
 local STATE_PATH = "~/.local/state/subtrack/state.json"
 local CONFIG_PATH = "~/.config/subtrack/config.toml"
+local SYSTEM_CONFIG_PATH = "/etc/subtrack/config.toml"
 local RING_DIR = "~/.local/state/subtrack/rings"
 local PANEL_ID = "local/noctalia-subtrack:panel"
 local SETTINGS_PANEL_ID = "local/noctalia-subtrack:settings"
@@ -124,6 +125,9 @@ local function loadBarConfig()
   }
 
   local content = noctalia.readFile(CONFIG_PATH)
+  if type(content) ~= "string" or content == "" then
+    content = noctalia.readFile(SYSTEM_CONFIG_PATH)
+  end
   if type(content) ~= "string" or content == "" then
     return
   end

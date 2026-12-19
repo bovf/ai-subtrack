@@ -229,10 +229,12 @@ Add `ai-subtrack` to your flake inputs:
 }
 ```
 
-#### Home Manager Module
+#### Home Manager Module (Declarative Tracker Config)
+
+Typed declarative options write `~/.config/subtrack/config.toml` (`force = true`) and automatically restart `subtrackd` on rebuild. If you omit all declarative options and `settings`, `~/.config/subtrack/config.toml` stays writable for the Noctalia Settings UI.
 
 ```nix
-{ inputs, ... }:
+{ config, inputs, ... }:
 {
   imports = [ inputs.ai-subtrack.homeManagerModules.default ];
 
@@ -240,24 +242,70 @@ Add `ai-subtrack` to your flake inputs:
     enable = true;
     interval = "15m";
     useTimer = false; # set true to use a systemd user timer instead of persistent daemon
+    # Pass OPENAI_ADMIN_KEY outside /nix/store (works with sops-nix / agenix string paths):
     # environmentFile = config.sops.secrets.subtrack-env.path;
+
     noctaliaPlugin.enable = true;
-    settings = {
-      openai_cycle_start_day = 19;
-      gcp_billing_mode = "manual";
-      terminal_cmd = "foot -e subtrack -w";
-      colab_gpu_rates = {
+
+    openai = {
+      monthlyGrantUSD = 200; # 100 (Pro Lite), 200 (Pro), or 500 (Pro 500)
+      cycleStartDay = 19;
+      codexSyncMode = "auto";
+    };
+
+    gcp = {
+      billingMode = "bigquery"; # "manual" or "bigquery"
+      bqTable = "";             # empty = auto-discover gcp_billing_export_v1_*
+      cycleStartDay = 1;
+      monthlyGrantUSD = 40;
+    };
+
+    colab = {
+      syncMode = "auto";
+      cycleStartDay = 1;
+      monthlyGrantCCU = 2000;
+      gpuRates = {
         t4 = 1.9;
         l4 = 4.8;
         g4 = 6.5;
         a100 = 14.0;
       };
     };
+
+    googleAI = {
+      monthlyCredits = 10000; # 10000 (Ultra 5x) or 25000 (Ultra 20x)
+      cycleStartDay = 11;
+      planSyncMode = "auto";
+    };
+
+    browserBridge = {
+      enable = true;
+      addr = "127.0.0.1:47821";
+      flowUrl = "https://labs.google/fx/tools/flow";
+      browserCmd = "brave";
+    };
+
+    bar = {
+      showCodex = true;
+      showGemini = true;
+      showRingPercent = false;
+      showOpenAIAPI = false;
+      showGCP = false;
+      showColab = false;
+      showAICredits = false;
+      showClaimAlerts = true;
+    };
+
+    terminalCmd = "foot -e subtrack -w";
+    # Escape hatch merged on top of typed options:
+    # settings = { ... };
   };
 }
 ```
 
 #### NixOS Module
+
+The NixOS module accepts the exact same typed declarative options (`openai`, `gcp`, `colab`, `googleAI`, `browserBridge`, `bar`, `terminalCmd`, `settings`) and writes `/etc/subtrack/config.toml` (used automatically whenever `~/.config/subtrack/config.toml` is absent):
 
 ```nix
 { inputs, ... }:
@@ -269,6 +317,10 @@ Add `ai-subtrack` to your flake inputs:
     interval = "15m";
     useTimer = false;
     noctaliaPlugin.enable = true;
+    openai = {
+      monthlyGrantUSD = 200;
+      cycleStartDay = 19;
+    };
   };
 }
 ```

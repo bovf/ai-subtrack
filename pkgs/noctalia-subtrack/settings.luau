@@ -8,6 +8,7 @@
 
 local CONFIG_DIR = "~/.config/subtrack"
 local CONFIG_PATH = "~/.config/subtrack/config.toml"
+local SYSTEM_CONFIG_PATH = "/etc/subtrack/config.toml"
 local AUTH_STATUS_PATH = "~/.local/state/subtrack/auth_status.json"
 local AUTH_POLL_MS = 2000
 
@@ -299,6 +300,9 @@ local function loadConfigFromDisk()
   envKeyPresent = (type(envVal) == "string" and trim(envVal) ~= "")
 
   local content = noctalia.readFile(CONFIG_PATH)
+  if type(content) ~= "string" or content == "" then
+    content = noctalia.readFile(SYSTEM_CONFIG_PATH)
+  end
   if type(content) ~= "string" or content == "" then
     return
   end
@@ -1399,7 +1403,13 @@ function onSaveClicked()
 
   local okWrite, writeErr = noctalia.writeFile(CONFIG_PATH, tomlText)
   if not okWrite then
-    statusError = "Failed to write config.toml: " .. tostring(writeErr)
+    local errStr = tostring(writeErr or "")
+    local lowerErr = string.lower(errStr)
+    if string.find(lowerErr, "read-only", 1, true) or string.find(lowerErr, "permission denied", 1, true) then
+      statusError = "config.toml is read-only (managed declaratively by Nix/Home Manager) — edit your Nix config instead."
+    else
+      statusError = "Failed to write config.toml: " .. errStr
+    end
     render()
     return
   end

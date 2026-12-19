@@ -495,3 +495,39 @@ func TestOpenAIProratedGrantSurvivesLiveCostSyncAndResetsNextCycle(t *testing.T)
 		t.Fatalf("expected full $100/$100 + $2.48 prepaid after Dec 25 reset, got %+v", snap4.Pools.OpenAIAPI)
 	}
 }
+
+func TestOpenAIUpgradeAndOverlappingGrantsNotClipped(t *testing.T) {
+	dec19 := time.Date(2026, 12, 19, 13, 30, 0, 0, time.UTC)
+	l := ledger.NewDefault(dec19, 25, 1, 1)
+	_ = l.SetClaim("openai_api", true, dec19)
+
+	// 1. User upgrades Pro $100 -> Pro $200 while config still has MonthlyGrantUSD=100:
+	// live grant sync ($200 + $4.48 prepaid) must NOT clip to $100.
+	if err := l.SetBalance("openai_api", 200.00, 4.48, dec19); err != nil {
+		t.Fatalf("SetBalance upgrade failed: %v", err)
+	}
+	snap := l.Snapshot(dec19)
+	if snap.Pools.OpenAIAPI.Remaining != 200.00 || snap.Pools.OpenAIAPI.Total != 200.00 || snap.Pools.OpenAIAPI.PrepaidBalanceUSD != 4.48 {
+		t.Fatalf("expected $200/$200 + $4.48 prepaid without clipping, got %+v", snap.Pools.OpenAIAPI)
+	}
+
+	// 2. Overlapping grants ($47 exp Dec 25 + $200 exp Jan 19 = $247) with MonthlyGrantUSD=200.
+	l.OpenAI.MonthlyGrantUSD = 200.00
+	if err := l.SetBalance("openai_api", 247.00, 4.48, dec19); err != nil {
+		t.Fatalf("SetBalance overlapping failed: %v", err)
+	}
+	l.ApplyOpenAISpend(12.00, dec19)
+	snap2 := l.Snapshot(dec19)
+	if snap2.Pools.OpenAIAPI.Total != 247.00 || snap2.Pools.OpenAIAPI.Remaining != 235.00 || snap2.Pools.OpenAIAPI.PrepaidBalanceUSD != 4.48 {
+		t.Fatalf("expected $235/$247 + $4.48 prepaid after $12 spend, got %+v", snap2.Pools.OpenAIAPI)
+	}
+
+	// 3. Explicitly depleted expiring grant ($0) still preserves prepaid balance and reports DEPLETED.
+	if err := l.SetBalance("openai_api", 0, 4.48, dec19); err != nil {
+		t.Fatalf("SetBalance depleted failed: %v", err)
+	}
+	snap3 := l.Snapshot(dec19)
+	if snap3.Pools.OpenAIAPI.Remaining != 0 || snap3.Pools.OpenAIAPI.Status != ledger.StatusDepleted || snap3.Pools.OpenAIAPI.PrepaidBalanceUSD != 4.48 {
+		t.Fatalf("expected DEPLETED $0 + $4.48 prepaid, got %+v", snap3.Pools.OpenAIAPI)
+	}
+}
