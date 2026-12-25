@@ -550,8 +550,9 @@ func TestGoogleAIPlanLimitsAgyAndCloudCodeFallback(t *testing.T) {
 func TestGCPBigQueryAutoDiscoveryAndCachedRetry(t *testing.T) {
 	now := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
 
+	fixtureToken := t.Name()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer ya29.bq-disc" {
+		if r.Header.Get("Authorization") != "Bearer "+fixtureToken {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -582,7 +583,7 @@ func TestGCPBigQueryAutoDiscoveryAndCachedRetry(t *testing.T) {
 	defer srv.Close()
 
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("GCP_ACCESS_TOKEN", "ya29.bq-disc")
+	t.Setenv("GCP_ACCESS_TOKEN", fixtureToken)
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
 
 	// 1. Blank BQTable triggers auto-discovery, prefers standard v1 table over detailed resource table, and queries credits applied ($14.25).
