@@ -94,8 +94,8 @@ func TestRenderTableIncludesSubscriptionUsageLimits(t *testing.T) {
 	snap := ledger.StateSnapshot{
 		UpdatedAt: now,
 		Pools: ledger.Pools{
-			OpenAIAPI: ledger.OpenAIPool{Label: "OpenAI API", Remaining: 100, Total: 100, ResetAt: now.Add(12 * 24 * time.Hour), DaysLeft: 12, Claimed: true, Status: ledger.StatusOK},
-			GCPCredits: ledger.GCPPool{Label: "GCP Ultra", Remaining: 40, Total: 40, NextExpiryAt: now.AddDate(1, 0, 0), Claimed: true, Status: ledger.StatusOK},
+			OpenAIAPI:  ledger.OpenAIPool{Label: "OpenAI API", Remaining: 200, Total: 200, ResetAt: now.Add(12 * 24 * time.Hour), DaysLeft: 12, Claimed: true, Status: ledger.StatusOK},
+			GCPCredits: ledger.GCPPool{Label: "GCP Ultra", Remaining: 100, Total: 100, NextExpiryAt: now.AddDate(1, 0, 0), Claimed: true, Status: ledger.StatusOK},
 			ColabCCU:   ledger.ColabPool{Label: "Colab CCUs", Remaining: 2000, Total: 2000, NextExpiryAt: now.Add(90 * 24 * time.Hour), Claimed: true, Status: ledger.StatusOK},
 		},
 		UsageLimits: ledger.UsageLimits{
@@ -142,6 +142,7 @@ func TestRenderTableIncludesSubscriptionUsageLimits(t *testing.T) {
 		"! HIGH USAGE",
 		"Google AI · Claude & GPT",
 		"100.0%",
+		"$100.00/mo auto-credited",
 	} {
 		if !strings.Contains(out, needle) {
 			t.Errorf("RenderTable missing usage limit %q:\n%s", needle, out)

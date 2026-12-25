@@ -589,9 +589,14 @@ local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any, planLim
     ccuSub = ccuSub .. string.format(" · LIVE %d VM (%.1f/hr)", ccuActiveVms, ccuActiveRate)
   end
 
+  local aiTotal = safeNum(aiCreds and aiCreds.total, 0)
+  local ultraTitle = (aiTotal >= 25000 or gcpTotal >= 100)
+    and "Google AI Ultra ($199.99/mo)"
+    or "Google AI Ultra ($99.99/mo)"
+
   local cardChildren: { any } = {
     ui.label({
-      text = "Google AI Ultra ($99.99/mo)",
+      text = ultraTitle,
       fontSize = 13,
       fontWeight = "semibold",
       color = TEXT_PRIMARY,
@@ -651,7 +656,6 @@ local function renderGoogleUltraCard(gcp: any, colab: any, aiCreds: any, planLim
   }
 
   -- Micro-bar 3: Google AI Credits (Flow / Whisk / Veo)
-  local aiTotal = safeNum(aiCreds and aiCreds.total, 0)
   if aiTotal > 0 then
     local aiRem = safeNum(aiCreds.remaining, 0)
     local aiTopUp = safeNum(aiCreds.topup_credits, 0)

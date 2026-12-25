@@ -162,7 +162,11 @@ func RenderTable(snap ledger.StateSnapshot, now time.Time, cursorIdx int, watchM
 			}
 			fmt.Fprintf(&b, "[i] GCP FIFO Queue: %s\n", strings.Join(parts, " -> "))
 		} else {
-			fmt.Fprintf(&b, "[x] Google Developer GCP link active ($%.2f/mo auto-credited)\n", ledger.GCPMonthlyGrantUSD)
+			gcpMonthly := gcp.Total
+			if gcpMonthly <= 0 {
+				gcpMonthly = ledger.GCPMonthlyGrantUSD
+			}
+			fmt.Fprintf(&b, "[x] Google Developer GCP link active ($%.2f/mo auto-credited)\n", gcpMonthly)
 		}
 	} else {
 		fmt.Fprintf(&b, "[ ] Google Developer GCP link pending (run: subtrack claim gcp_credits)\n")
